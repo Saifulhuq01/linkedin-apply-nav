@@ -38,7 +38,8 @@ apply-nav/
 │       ├── resume.js               # Resume upload
 │       ├── config.js               # User profile management
 │       ├── history.js              # Application history table
-│       └── setup.js                # First-run checklist + Connect LinkedIn
+│       ├── setup.js                # First-run checklist + Connect LinkedIn
+│       └── coach.js                # Career Coach guided flow
 ├── ats_handlers/
 │   ├── base.py                     # Abstract ATS handler
 │   ├── easy_apply.py               # LinkedIn Easy Apply handler
@@ -52,6 +53,7 @@ apply-nav/
 ├── ats_router.py                   # ATS type detection & routing
 ├── answer_cache.py                 # Cache for screening-question answers
 ├── linkedin_login.py               # One-time LinkedIn sign-in window
+├── resume_pdf.py                   # Turns resume text into a clean PDF
 ├── pyproject.toml                  # Dependencies (installed by uv)
 ├── config.yaml                     # Configuration template (committed)
 ├── config.local.yaml               # Your config with secrets (gitignored)
@@ -93,6 +95,21 @@ After that it starts in a few seconds. The dashboard opens at `http://localhost:
 4. *Optional:* add a Gemini API key in Settings for AI matching. Without one, a keyword matcher is used.
 
 Command-line sign-in also works: `uv run python linkedin_login.py`
+
+---
+
+## 🎯 Career Coach (guided flow)
+
+The first tab walks you through everything in order:
+
+1. **Role** — tell it the job you want and where.
+2. **Resume** — upload your current PDF.
+3. **Suggestions** — AI reviews the resume *for that role*: fit score, strengths, gaps, missing keywords and concrete fixes (untick any you don't want).
+4. **Better version** — AI rewrites the resume using only facts you gave it; anything it can't know becomes an `[add …]` placeholder you must fill in. Edit freely, then save — it becomes a clean PDF and your active resume.
+5. **Job picks** — searches LinkedIn for the role and ranks every job against your new resume, with the reasons.
+6. **Apply** — one click opens the application; you confirm before anything is submitted.
+
+Without an AI key, steps 3–4 fall back to basic checks and manual editing.
 
 ---
 

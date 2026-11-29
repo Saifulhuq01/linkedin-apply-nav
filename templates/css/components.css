@@ -498,3 +498,53 @@
   padding: 0.2rem 0.6rem;
   font-size: 0.72rem;
 }
+
+/* ─── Career Coach ───────────────────────────────────────── */
+.coach-wrap { max-width: 920px; display: flex; flex-direction: column; gap: 1.25rem; }
+.coach-step.locked { opacity: 0.45; pointer-events: none; }
+.coach-h { font-size: 1.05rem; font-weight: 700; margin-bottom: 1rem; }
+.coach-sub { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--text-secondary); margin: 1rem 0 0.4rem; }
+.coach-hint { font-size: 0.82rem; color: var(--text-secondary); line-height: 1.45; }
+.coach-hint mark { background: rgba(245,158,11,0.25); color: var(--text-primary); padding: 0 0.2rem; border-radius: 3px; }
+.coach-error { color: var(--danger, #ef4444); font-size: 0.85rem; }
+.coach-warn { color: var(--warning); font-size: 0.82rem; margin: 0.5rem 0; }
+.coach-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-top: 1rem; }
+.coach-check { display: flex; align-items: center; gap: 0.4rem; font-size: 0.82rem; color: var(--text-secondary); }
+.coach-check input { width: auto; accent-color: var(--accent); }
+
+.coach-progress { list-style: none; display: flex; flex-wrap: wrap; gap: 0.4rem; counter-reset: step; }
+.coach-progress li { counter-increment: step; font-size: 0.75rem; padding: 0.35rem 0.7rem; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-muted); }
+.coach-progress li::before { content: counter(step) ". "; }
+.coach-progress li.current { border-color: var(--accent); color: var(--text-primary); }
+.coach-progress li.done { border-color: rgba(34,197,94,0.4); color: var(--success); }
+.coach-progress li.done::before { content: "✓ "; }
+
+.coach-resume-card { display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+  padding: 0.75rem 1rem; border: 1px solid var(--border); border-radius: 0.5rem; }
+.coach-details { margin-top: 0.75rem; font-size: 0.82rem; color: var(--text-secondary); }
+.coach-details summary { cursor: pointer; }
+.coach-pre { white-space: pre-wrap; font-family: var(--font-mono); font-size: 0.72rem; max-height: 260px;
+  overflow: auto; background: rgba(0,0,0,0.2); padding: 0.75rem; border-radius: 0.5rem; margin-top: 0.5rem; }
+
+.coach-score-row { display: flex; align-items: center; gap: 1rem; }
+.coach-sugg-list { display: flex; flex-direction: column; gap: 0.5rem; }
+.coach-sugg { display: flex; gap: 0.6rem; align-items: flex-start; font-size: 0.85rem; line-height: 1.4;
+  padding: 0.6rem 0.75rem; border: 1px solid var(--border); border-radius: 0.5rem; cursor: pointer; }
+.coach-sugg input { width: auto; margin-top: 0.2rem; accent-color: var(--accent); }
+.coach-sugg-head { font-weight: 600; color: var(--text-primary); margin-bottom: 0.15rem; }
+
+.coach-editor { font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.5; min-height: 380px; }
+
+.coach-job { display: flex; gap: 0.9rem; align-items: flex-start; padding: 0.85rem 0;
+  border-top: 1px solid var(--border); }
+.coach-job:first-of-type { border-top: 0; }
+.coach-job-body { flex: 1; min-width: 0; }
+.coach-job-title { font-weight: 600; margin-bottom: 0.15rem; }
+.coach-why { font-size: 0.82rem; color: var(--text-secondary); margin: 0.35rem 0; }
+
+@media (max-width: 640px) {
+  .coach-job { flex-wrap: wrap; }
+  .coach-resume-card { flex-direction: column; align-items: flex-start; }
+}

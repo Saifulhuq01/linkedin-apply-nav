@@ -84,6 +84,37 @@ class ResumeManager:
         logger.info("Resume indexed as active: %s", stored_filename)
         return {k: v for k, v in entry.items() if k != "raw_text"}
 
+    def save_text_version(self, text: str, pdf_bytes: bytes, label: str, target_role: str = "") -> dict:
+        """Save an edited/AI-improved resume (text + rendered PDF) as a new active version."""
+        import re
+        from datetime import datetime
+
+        _ensure_dirs()
+        ts = int(time.time())
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", label).strip("_")[:50] or "resume"
+        stored_filename = f"{ts}_{safe}.pdf"
+        (RESUMES_DIR / stored_filename).write_bytes(pdf_bytes)
+
+        entry = {
+            "filename": stored_filename,
+            "original_name": f"{safe}.pdf",
+            "uploaded_at": datetime.utcnow().isoformat(),
+            "is_active": True,
+            "target_role": target_role,
+            "source": "coach",
+            "structured": self._heuristic_extract(text),
+            "raw_text": text,
+        }
+        index = _load_index()
+        for e in index:
+            e["is_active"] = False
+        index.append(entry)
+        _save_index(index)
+        DEFAULT_PDF_PATH.write_bytes(pdf_bytes)
+        DEFAULT_TXT_PATH.write_text(text, encoding="utf-8")
+        logger.info("Saved improved resume version: %s", stored_filename)
+        return {k: v for k, v in entry.items() if k != "raw_text"}
+
     def get_active_resume(self) -> Optional[dict]:
         """Returns the active resume record from the index."""
         index = _load_index()

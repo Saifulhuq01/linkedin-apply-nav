@@ -188,6 +188,17 @@ class SearchProfile(BaseModel):
 class ResumeActivateRequest(BaseModel):
     filename: str
 
+class CoachRoleRequest(BaseModel):
+    role: str
+    location: str = ""
+
+class CoachImproveRequest(BaseModel):
+    suggestions: List[str] = []
+    notes: str = ""
+
+class CoachSaveRequest(BaseModel):
+    text: str
+
 
 # ─── Connection Manager ───────────────────────────────────────
 
@@ -757,6 +768,95 @@ async def _run_login_background():
         await broadcast_status("idle")
 
 
+# ─── Career Coach (role → resume review → improved version → jobs) ──
+
+def _coach_cfg() -> Dict[str, Any]:
+    return load_config().get("coach", {}) or {}
+
+
+@app.get("/api/coach/state")
+async def coach_state():
+    coach = _coach_cfg()
+    active = RESUME_MANAGER.get_active_resume()
+    return {
+        "role": coach.get("role", ""),
+        "location": coach.get("location", "") or load_config().get("search", {}).get("default_location", ""),
+        "resume": active,
+        "resume_text": RESUME_MANAGER.get_plain_text() if active else "",
+        "ai_available": LLM.ai_available(),
+        "ai_provider": LLM.provider_name,
+        "session_valid": _session_valid,
+    }
+
+
+@app.post("/api/coach/role")
+async def coach_set_role(request: CoachRoleRequest):
+    global CONFIG
+    role = request.role.strip()
+    if not role:
+        raise HTTPException(400, "Tell me which role you want to apply for.")
+    cfg = load_config()
+    cfg["coach"] = {**(cfg.get("coach") or {}), "role": role[:120], "location": request.location.strip()[:120]}
+    save_config(cfg)
+    CONFIG = cfg
+    return {"status": "success"}
+
+
+@app.post("/api/coach/review")
+async def coach_review():
+    coach = _coach_cfg()
+    if not coach.get("role"):
+        raise HTTPException(400, "Set your target role first.")
+    text = RESUME_MANAGER.get_plain_text()
+    if not text.strip():
+        raise HTTPException(400, "Upload your resume first (PDF with selectable text).")
+    return await LLM.review_resume(text, coach["role"], coach.get("location", ""))
+
+
+@app.post("/api/coach/improve")
+async def coach_improve(request: CoachImproveRequest):
+    coach = _coach_cfg()
+    text = RESUME_MANAGER.get_plain_text()
+    if not coach.get("role") or not text.strip():
+        raise HTTPException(400, "Set your role and upload your resume first.")
+    try:
+        improved = await LLM.improve_resume(text, coach["role"], request.suggestions[:15], request.notes[:3000])
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.exception("Resume improve failed")
+        raise HTTPException(502, f"AI request failed: {e}")
+    return {"text": improved}
+
+
+@app.post("/api/coach/save-version")
+async def coach_save_version(request: CoachSaveRequest):
+    from resume_pdf import render_resume_pdf
+
+    text = request.text.strip()
+    if len(text) < 100:
+        raise HTTPException(400, "The resume text is too short to save.")
+    if "[add " in text.lower():
+        raise HTTPException(400, "Fill in or delete every [add ...] placeholder first — they would show up on your resume.")
+    role = _coach_cfg().get("role", "")
+    try:
+        pdf_bytes = await render_resume_pdf(text)
+    except Exception as e:
+        logger.exception("PDF render failed")
+        raise HTTPException(500, f"Could not create the PDF: {e}")
+    record = RESUME_MANAGER.save_text_version(text, pdf_bytes, f"Resume_{role or 'improved'}", target_role=role)
+    return {"status": "success", "resume": record}
+
+
+@app.get("/api/resume/file/{filename}")
+async def get_resume_file(filename: str):
+    from resume_manager import RESUMES_DIR
+    path = (RESUMES_DIR / filename).resolve()
+    if path.parent != RESUMES_DIR.resolve() or path.suffix.lower() != ".pdf" or not path.exists():
+        raise HTTPException(404, "Resume not found.")
+    return FileResponse(str(path), media_type="application/pdf")
+
+
 @app.get("/api/setup-status")
 async def get_setup_status():
     """First-run checklist shown on the dashboard."""
@@ -881,25 +981,36 @@ async def run_search_background(request: SearchRequest):
         max_pages = min(request.max_pages, 5)
 
         for pg_num in range(max_pages):
-            # Extract job IDs from current page
-            ids = await page.evaluate("""() => {
-                const els = document.querySelectorAll('[data-job-id]');
-                return Array.from(els).map(e => e.getAttribute('data-job-id')).filter(Boolean);
-            }""")
-            job_ids.extend([jid for jid in ids if jid not in job_ids])
+            # Wait for job cards (LinkedIn renders them late), then scroll the
+            # results list so lazy-loaded cards appear.
+            try:
+                await page.wait_for_function(
+                    "() => document.querySelector('[componentkey^=\"job-card-component-ref-\"],[data-job-id],[data-occludable-job-id],a[href*=\"/jobs/view/\"]')",
+                    timeout=12000,
+                )
+            except Exception:
+                pass
+            await _scroll_job_list(page)
+            ids = await page.evaluate(_EXTRACT_JOB_IDS_JS)
+            new_ids = [jid for jid in ids if jid not in job_ids]
+            job_ids.extend(new_ids)
             await broadcast_log(f"Page {pg_num + 1}: found {len(ids)} job IDs (total: {len(job_ids)})", "info")
+            if pg_num > 0 and not new_ids:
+                break  # no more results
+
+            if pg_num == 0 and len(ids) < 3:
+                await _save_search_debug(page)
+                if not ids:
+                    break
 
             if pg_num < max_pages - 1:
-                # Scroll to bottom and wait for next page
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                await asyncio.sleep(2.0)
-
-                # Try to click next page
-                next_btn = page.locator("button[aria-label='Next']")
-                if await next_btn.count() > 0:
-                    await next_btn.first.click()
-                    await asyncio.sleep(3.0)
-                else:
+                # Page by URL (?start=25, 50, …) — works on both the old and new LinkedIn job pages,
+                # where clicking "Next" is unreliable.
+                before = len(job_ids)
+                await asyncio.sleep(random.uniform(1.5, 3.0))
+                await page.goto(f"{url}&start={(pg_num + 1) * 25}", wait_until="domcontentloaded", timeout=30000)
+                await asyncio.sleep(3.0)
+                if before == 0:
                     break
 
         await broadcast_log(f"Found {len(job_ids)} job IDs total.", "success")
@@ -975,35 +1086,114 @@ async def run_search_background(request: SearchRequest):
         await broadcast_status("idle")
 
 
+# Several ways LinkedIn exposes job IDs; its markup changes often.
+_EXTRACT_JOB_IDS_JS = r"""() => {
+    const ids = [];
+    const add = v => { if (v && /^\d{6,}$/.test(v) && !ids.includes(v)) ids.push(v); };
+    // New LinkedIn job search page (2026): componentkey="job-card-component-ref-<id>"
+    document.querySelectorAll('[componentkey^="job-card-component-ref-"]').forEach(e =>
+        add(e.getAttribute('componentkey').replace('job-card-component-ref-', '')));
+    document.querySelectorAll('[data-job-id],[data-occludable-job-id]').forEach(e =>
+        add(e.getAttribute('data-job-id') || e.getAttribute('data-occludable-job-id')));
+    document.querySelectorAll('a[href*="/jobs/view/"]').forEach(a => {
+        const m = a.href.match(/\/jobs\/view\/(?:[^/?]*-)?(\d{6,})/); if (m) add(m[1]); });
+    document.querySelectorAll('a[href*="currentJobId="]').forEach(a => {
+        const m = a.href.match(/currentJobId=(\d{6,})/); if (m) add(m[1]); });
+    document.querySelectorAll('[data-entity-urn*="jobPosting"],[data-view-tracking-scope*="jobPosting"]').forEach(e => {
+        const m = (e.getAttribute('data-entity-urn') || '').match(/jobPosting:(\d{6,})/); if (m) add(m[1]); });
+    return ids;
+}"""
+
+
+async def _scroll_job_list(page) -> None:
+    """Scroll the left-hand results list (not the window) so all cards load."""
+    for _ in range(6):
+        await page.evaluate("""() => {
+            const card = document.querySelector('[componentkey^="job-card-component-ref-"],[data-job-id],[data-occludable-job-id],a[href*="/jobs/view/"]');
+            let el = card;
+            while (el && el !== document.body) {
+                const s = getComputedStyle(el);
+                if (/(auto|scroll)/.test(s.overflowY) && el.scrollHeight > el.clientHeight) break;
+                el = el.parentElement;
+            }
+            (el && el !== document.body ? el : document.scrollingElement).scrollBy(0, 900);
+        }""")
+        await asyncio.sleep(0.7)
+
+
+async def _save_search_debug(page) -> None:
+    """When a search finds nothing, keep a local copy of the page to see why (data/ is gitignored)."""
+    try:
+        debug_dir = WORKSPACE_DIR / "data" / "debug"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        (debug_dir / "last_empty_search.html").write_text(await page.content(), encoding="utf-8")
+        await page.screenshot(path=str(debug_dir / "last_empty_search.png"))
+        title = await page.title()
+        await broadcast_log(f"No job cards found on '{title}' ({page.url[:90]}). Saved data/debug/ for troubleshooting.", "warning")
+    except Exception as e:
+        logger.warning("Could not save search debug page: %s", e)
+
+
 async def _extract_job_from_page(page, job_id: str, fallback_location: str) -> dict:
-    """Extract job details from the LinkedIn job view page."""
+    """Extract job details from the LinkedIn job view page (tries several layouts, never waits long)."""
     try:
-        title = await page.locator(".job-details-jobs-unified-top-card__job-title, h1.t-24").first.inner_text()
+        await page.wait_for_selector("h1", timeout=8000)
     except Exception:
-        title = f"Job {job_id}"
+        pass
+    data = await page.evaluate(r"""() => {
+        const txt = sels => { for (const s of sels) { const e = document.querySelector(s);
+            if (e && e.innerText.trim()) return e.innerText.trim(); } return ''; };
+        const title = txt(['.job-details-jobs-unified-top-card__job-title', 'h1.t-24', 'main h1', 'h1']);
+        const company = txt(['.job-details-jobs-unified-top-card__company-name',
+            '.job-details-jobs-unified-top-card__company-name a', 'main a[href*="/company/"]', 'a[href*="/company/"]']);
+        const location = txt(['.job-details-jobs-unified-top-card__primary-description-container',
+            '.job-details-jobs-unified-top-card__bullet', '.job-details-jobs-unified-top-card__primary-description']);
+        let desc = txt(['.jobs-description__content', '.jobs-description-content', '#job-details',
+            '.jobs-box__html-content', '[data-testid="expandable-text-box"]']);
+        if (!desc) {
+            const h = [...document.querySelectorAll('h2,h3')].find(x => /about the job/i.test(x.innerText));
+            if (h) desc = (h.closest('section,div') || h.parentElement).innerText.trim();
+        }
+        // Newer layouts: page title is "Job Title | Company | LinkedIn"
+        const tparts = document.title.split(' | ').map(s => s.trim());
+        const docTitle = tparts.length >= 3 ? tparts[0] : '';
+        const docCompany = tparts.length >= 3 ? tparts[1] : '';
+        // Location sits next to the company name: "Company · City, State, Country (On-site) · 2 days ago"
+        let loc = location;
+        const companyName = company || docCompany;
+        const finalTitle = (title && !/^(jobs|linkedin)$/i.test(title)) ? title : docTitle;
+        const looksLikePlace = p => p.length < 80 && p !== finalTitle && p !== companyName
+            && /,|remote|on-site|onsite|hybrid|india|area/i.test(p)
+            && !/ago|applicant|promoted|reposted|clicked|response/i.test(p);
+        const link = document.querySelector('main a[href*="/company/"], a[href*="/company/"]');
+        let el = link;
+        for (let i = 0; !loc && el && i < 6; i++) {
+            el = el.parentElement;
+            const parts = (el?.innerText || '').split(/[·•\n]/).map(s => s.trim()).filter(Boolean);
+            const idx = parts.findIndex(p => p === companyName);
+            if (idx >= 0) loc = parts.slice(idx + 1, idx + 6).find(looksLikePlace) || '';
+        }
+        return { title: finalTitle, company: company || docCompany, location: loc, desc };
+    }""")
 
-    try:
-        company = await page.locator(".job-details-jobs-unified-top-card__company-name").first.inner_text()
-    except Exception:
-        company = "Unknown Company"
-
-    try:
-        location_el = page.locator(".job-details-jobs-unified-top-card__bullet, .job-details-jobs-unified-top-card__primary-description")
-        location = await location_el.first.inner_text() if await location_el.count() > 0 else fallback_location
-    except Exception:
-        location = fallback_location
-
-    try:
-        desc = await page.locator(".jobs-description__content, .jobs-description-content").first.inner_text()
-    except Exception:
-        desc = ""
-
+    if not data.get("title"):
+        try:
+            debug_dir = WORKSPACE_DIR / "data" / "debug"
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            (debug_dir / "last_job_page.html").write_text(await page.content(), encoding="utf-8")
+            logger.info("Job title not found (page title: %r, url: %s) — saved data/debug/last_job_page.html",
+                        await page.title(), page.url[:100])
+        except Exception:
+            pass
+    title = (data.get("title") or f"Job {job_id}").split("\n")[0]
+    company = (data.get("company") or "Unknown Company").split("\n")[0]
+    location = (data.get("location") or fallback_location).split("\n")[0]
     return {
         "job_id": job_id,
-        "title": title.strip(),
-        "company": company.strip(),
-        "location": location.strip(),
-        "description": desc.strip()[:2000],
+        "title": title.strip()[:150],
+        "company": company.strip()[:120],
+        "location": location.strip()[:120],
+        "description": (data.get("desc") or "").strip()[:4000],
         "analysis": None,
     }
 

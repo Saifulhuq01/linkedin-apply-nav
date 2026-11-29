@@ -124,8 +124,28 @@ def upsert_job(job_dict: dict) -> bool:
                 job_dict.get("resume_version", ""),
             ),
         )
+        inserted = cursor.rowcount > 0
+        if not inserted:
+            # Seen before: refresh the job details we scraped, but never touch its status/score.
+            conn.execute(
+                """UPDATE applications SET
+                       title = COALESCE(NULLIF(?, ''), title),
+                       company = COALESCE(NULLIF(?, ''), company),
+                       location = COALESCE(NULLIF(?, ''), location),
+                       apply_url = COALESCE(NULLIF(?, ''), apply_url),
+                       raw_jd = COALESCE(NULLIF(?, ''), raw_jd)
+                   WHERE job_id = ?""",
+                (
+                    job_dict.get("title", ""),
+                    job_dict.get("company", ""),
+                    job_dict.get("location", ""),
+                    job_dict.get("apply_url", ""),
+                    job_dict.get("raw_jd", ""),
+                    job_dict.get("job_id", ""),
+                ),
+            )
         conn.commit()
-        return cursor.rowcount > 0
+        return inserted
     finally:
         conn.close()
 

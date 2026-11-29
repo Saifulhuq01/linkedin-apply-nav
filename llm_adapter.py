@@ -49,6 +49,58 @@ RESUME TEXT:
 {resume_text}"""
 
 
+REVIEW_RESUME_PROMPT = """You are an experienced recruiter and resume coach. The candidate wants to apply for this role:
+TARGET ROLE: {role}
+LOCATION: {location}
+
+Review the resume below for that role. Be specific and practical.
+Rules:
+- Base every point only on what the resume actually says. Never assume experience that is not written.
+- Suggestions must be things the candidate can do: reword, reorder, quantify, cut, or add real details they have.
+- When a suggestion needs a fact you don't have (a number, a tool, a result), say "add if true".
+
+Return ONLY valid JSON with exactly these keys:
+match_score (0-100 integer: how well the resume fits the target role today),
+summary (string, 2-3 sentences),
+strengths (list of short strings),
+gaps (list of short strings: what the role usually needs that the resume does not show),
+missing_keywords (list of single words/short phrases recruiters search for in this role, not present in the resume),
+suggestions (list of objects with keys: section (string), problem (string), fix (string)) — 4 to 10 items, most important first.
+
+RESUME:
+{resume_text}"""
+
+IMPROVE_RESUME_PROMPT = """Rewrite the candidate's resume so it is as strong as possible for the target role, applying the accepted suggestions.
+
+TARGET ROLE: {role}
+
+STRICT TRUTH RULES (most important):
+- Use ONLY facts from the original resume and the candidate's extra notes. Do not invent employers, job titles, dates, degrees, certifications, tools, skills, numbers or results.
+- If a bullet would be stronger with a number you don't have, write a placeholder like [add number] so the candidate can fill it in honestly.
+- Keep the candidate's real name and contact details exactly as written.
+
+STYLE:
+- One page if possible. Strong action verbs, results first, no buzzword stuffing.
+- Put the skills and experience most relevant to the target role first.
+- Use relevant keywords from the job market only where they are true for this candidate.
+
+OUTPUT FORMAT (plain text, nothing else, no code fences):
+# Full Name
+Contact line (city | phone | email | links)
+## SECTION NAME
+Plain lines for text, and lines starting with "- " for bullets.
+Use "### Job Title — Company | Dates" for each job or project heading.
+
+ACCEPTED SUGGESTIONS:
+{suggestions}
+
+CANDIDATE'S EXTRA NOTES (true facts they added):
+{notes}
+
+ORIGINAL RESUME:
+{resume_text}"""
+
+
 # ─── Heuristic Keywords ───────────────────────────────────────
 
 _HEURISTIC_KEYWORDS = [
@@ -240,6 +292,125 @@ class LLMAdapter:
 
         mgr = ResumeManager()
         return mgr._heuristic_extract(resume_text)
+
+    # ─── Career Coach: resume review & rewrite ────────────────
+
+    def ai_available(self) -> bool:
+        return (self._provider == "gemini" and bool(self._get_gemini_key())) or self._provider == "ollama"
+
+    async def review_resume(self, resume_text: str, role: str, location: str = "") -> Dict[str, Any]:
+        """Review the resume for a target role. Falls back to basic checks without AI."""
+        if self.ai_available():
+            prompt = REVIEW_RESUME_PROMPT.format(
+                role=role, location=location or "any", resume_text=resume_text[:8000]
+            )
+            try:
+                if self._provider == "gemini":
+                    result = await self._gemini_json(prompt)
+                else:
+                    result = await self._ollama_call(prompt, json_mode=True)
+                return self._normalize_review(result, ai=True)
+            except Exception as e:
+                logger.warning("AI resume review failed (%s): %s — using basic checks", self._provider, e)
+        return self._heuristic_review(resume_text, role)
+
+    async def improve_resume(self, resume_text: str, role: str, suggestions: List[str], notes: str) -> str:
+        """Return an improved resume text. Raises RuntimeError when no AI is configured."""
+        if not self.ai_available():
+            raise RuntimeError("No AI provider is set up. Add a Gemini key in Settings, or edit the text yourself.")
+        prompt = IMPROVE_RESUME_PROMPT.format(
+            role=role,
+            suggestions="\n".join(f"- {s}" for s in suggestions) or "- (none selected; general improvement)",
+            notes=notes.strip() or "(none)",
+            resume_text=resume_text[:8000],
+        )
+        if self._provider == "gemini":
+            text = await self._gemini_text(prompt)
+        else:
+            text = await self._ollama_call(prompt, json_mode=False)
+        text = re.sub(r"^```\w*\s*|```\s*$", "", text.strip()).strip()
+        if len(text) < 200:
+            raise RuntimeError("The AI returned an unusually short resume. Please try again.")
+        return text
+
+    @staticmethod
+    def _normalize_review(result: dict, ai: bool) -> Dict[str, Any]:
+        def as_list(v):
+            return [str(x) for x in v] if isinstance(v, list) else []
+
+        suggestions = []
+        for s in result.get("suggestions", []) or []:
+            if isinstance(s, dict):
+                suggestions.append({
+                    "section": str(s.get("section", "")),
+                    "problem": str(s.get("problem", "")),
+                    "fix": str(s.get("fix", "")),
+                })
+            elif s:
+                suggestions.append({"section": "", "problem": "", "fix": str(s)})
+        try:
+            score = max(0, min(100, int(result.get("match_score", 0))))
+        except (TypeError, ValueError):
+            score = 0
+        return {
+            "ai": ai,
+            "match_score": score,
+            "summary": str(result.get("summary", "")),
+            "strengths": as_list(result.get("strengths")),
+            "gaps": as_list(result.get("gaps")),
+            "missing_keywords": as_list(result.get("missing_keywords")),
+            "suggestions": suggestions,
+        }
+
+    def _heuristic_review(self, resume_text: str, role: str) -> Dict[str, Any]:
+        """Basic, honest checks when no AI is configured."""
+        text = resume_text or ""
+        lower = text.lower()
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        bullets = [l for l in lines if l[:1] in "-•*▪●" or re.match(r"^\d+[.)]\s", l)]
+        quantified = [l for l in bullets if re.search(r"\d", l)]
+        words = len(text.split())
+
+        strengths, gaps, suggestions = [], [], []
+        if re.search(r"[\w.+-]+@[\w-]+\.\w+", text):
+            strengths.append("Email address is present")
+        else:
+            suggestions.append({"section": "Header", "problem": "No email found", "fix": "Add a professional email address at the top."})
+        if re.search(r"\+?\d[\d\s\-()]{8,}\d", text):
+            strengths.append("Phone number is present")
+        else:
+            suggestions.append({"section": "Header", "problem": "No phone number found", "fix": "Add your phone number with country code."})
+        if "linkedin.com/in/" not in lower:
+            suggestions.append({"section": "Header", "problem": "No LinkedIn link", "fix": "Add your LinkedIn profile URL."})
+        if bullets and len(quantified) < max(2, len(bullets) // 3):
+            suggestions.append({"section": "Experience", "problem": f"Only {len(quantified)} of {len(bullets)} bullets have numbers",
+                                "fix": "Add real results to bullets (users, % faster, time saved, team size) — add if true."})
+        if words > 900:
+            suggestions.append({"section": "Overall", "problem": f"Long resume (~{words} words)", "fix": "Cut older or unrelated points; aim for one page."})
+        elif words < 200:
+            suggestions.append({"section": "Overall", "problem": f"Very short resume (~{words} words)", "fix": "Describe your projects and what you built in more detail."})
+        if "summary" not in lower and "objective" not in lower and "profile" not in lower:
+            suggestions.append({"section": "Summary", "problem": "No summary section",
+                                "fix": f"Add 2-3 lines at the top saying who you are and why you fit a {role} role."})
+
+        role_words = [w for w in re.findall(r"[a-zA-Z+#.]{3,}", role.lower()) if w not in {"senior", "junior", "and", "the", "for", "engineer", "developer"}]
+        missing = [w for w in role_words if w not in lower]
+        jd_skills = [disp for kw, disp in _HEURISTIC_KEYWORDS if kw in lower]
+        if jd_skills:
+            strengths.append("Skills found: " + ", ".join(jd_skills[:8]))
+        if missing:
+            gaps.append("Resume never mentions: " + ", ".join(missing))
+
+        score = 40 + min(30, len(jd_skills) * 4) + (10 if not missing else 0) + min(20, len(quantified) * 4)
+        return {
+            "ai": False,
+            "match_score": max(10, min(95, score)),
+            "summary": "Basic checks only (no AI set up). Add a Gemini key in Settings for a full review tailored to the role.",
+            "strengths": strengths,
+            "gaps": gaps,
+            "missing_keywords": missing,
+            "suggestions": suggestions,
+        }
 
     # ─── Gemini Provider ──────────────────────────────────────
 

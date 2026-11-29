@@ -69,14 +69,101 @@
 
         <!-- ══ PAGE TABS ════════════════════════════════════════ -->
         <div class="page-tabs">
-            <button class="page-tab active" id="tab-search" onclick="switchPage('page-search', this)">🔍 Search &amp;
+            <button class="page-tab active" id="tab-coach" onclick="switchPage('page-coach', this)">🎯 Career Coach</button>
+            <button class="page-tab" id="tab-search" onclick="switchPage('page-search', this)">🔍 Search &amp;
                 Apply</button>
             <button class="page-tab" id="tab-history" onclick="switchPage('page-history', this)">📊 History</button>
             <button class="page-tab" id="tab-settings" onclick="switchPage('page-settings', this)">⚙️ Settings</button>
         </div>
 
+        <!-- ══ PAGE: Career Coach ══════════════════════════════ -->
+        <div id="page-coach" class="page-content active">
+            <div class="coach-wrap">
+                <ol class="coach-progress" id="coach-progress">
+                    <li data-step="1">Role</li><li data-step="2">Resume</li><li data-step="3">Suggestions</li>
+                    <li data-step="4">Better version</li><li data-step="5">Job picks</li><li data-step="6">Apply</li>
+                </ol>
+
+                <!-- Step 1 -->
+                <section class="glass-card coach-step" id="coach-step-1">
+                    <h3 class="coach-h">1 · Which role are you applying for?</h3>
+                    <div class="config-grid">
+                        <div class="form-group">
+                            <label for="coach-role">Target role</label>
+                            <input type="text" id="coach-role" class="form-control" placeholder="e.g. Java Backend Developer">
+                        </div>
+                        <div class="form-group">
+                            <label for="coach-location">Location</label>
+                            <input type="text" id="coach-location" class="form-control" placeholder="e.g. Chennai, Bangalore, Remote">
+                        </div>
+                    </div>
+                    <button class="btn btn-primary" onclick="coachSaveRole()">Save &amp; continue</button>
+                </section>
+
+                <!-- Step 2 -->
+                <section class="glass-card coach-step" id="coach-step-2">
+                    <h3 class="coach-h">2 · Your resume</h3>
+                    <div id="coach-resume-box"></div>
+                    <input type="file" id="coach-resume-input" accept=".pdf" style="display:none;" onchange="coachUploadResume(this)">
+                    <div class="coach-actions">
+                        <button class="btn btn-secondary" onclick="document.getElementById('coach-resume-input').click()">Upload a PDF</button>
+                        <button class="btn btn-primary" id="coach-review-btn" onclick="coachReview()">Review my resume</button>
+                    </div>
+                </section>
+
+                <!-- Step 3 -->
+                <section class="glass-card coach-step" id="coach-step-3">
+                    <h3 class="coach-h">3 · Suggestions for this role</h3>
+                    <div id="coach-review"></div>
+                    <div class="form-group" style="margin-top:1rem;">
+                        <label for="coach-notes">Anything true to add? (numbers, projects, tools, certificates)</label>
+                        <textarea id="coach-notes" class="form-control" rows="3"
+                            placeholder="e.g. Cut API response time from 800ms to 200ms; built a Kafka pipeline for 1M events/day"></textarea>
+                    </div>
+                    <button class="btn btn-primary" id="coach-improve-btn" onclick="coachImprove()">Make the better version</button>
+                </section>
+
+                <!-- Step 4 -->
+                <section class="glass-card coach-step" id="coach-step-4">
+                    <h3 class="coach-h">4 · Your better resume</h3>
+                    <p class="coach-hint">Read it carefully and edit anything. Replace every <mark>[add …]</mark> with a real
+                        detail or delete it. Nothing here should be untrue.</p>
+                    <textarea id="coach-improved" class="form-control coach-editor" rows="22"></textarea>
+                    <div class="coach-actions">
+                        <button class="btn btn-success" id="coach-save-btn" onclick="coachSaveVersion()">Save as my resume (PDF)</button>
+                        <span id="coach-save-status" class="coach-hint"></span>
+                    </div>
+                </section>
+
+                <!-- Step 5 -->
+                <section class="glass-card coach-step" id="coach-step-5">
+                    <h3 class="coach-h">5 · Jobs picked for you</h3>
+                    <p class="coach-hint" id="coach-jobs-hint">Searches LinkedIn for your role and ranks every job against your resume.</p>
+                    <div class="coach-actions">
+                        <button class="btn btn-primary" id="coach-find-btn" onclick="coachFindJobs()">Find matching jobs</button>
+                        <label class="coach-check"><input type="checkbox" id="coach-easy-only" checked> Easy Apply only</label>
+                        <select id="coach-date" class="form-control" style="width:auto;">
+                            <option value="r604800">Past week</option>
+                            <option value="r86400">Past 24 hours</option>
+                            <option value="r2592000">Past month</option>
+                            <option value="">Any time</option>
+                        </select>
+                    </div>
+                    <div id="coach-jobs"></div>
+                </section>
+
+                <!-- Step 6 -->
+                <section class="glass-card coach-step" id="coach-step-6">
+                    <h3 class="coach-h">6 · Apply</h3>
+                    <p class="coach-hint">Click <strong>Apply</strong> on a job above. A browser opens and fills the form; it
+                        stops and asks you about anything it doesn't know, and nothing is submitted until you click
+                        <strong>Confirm &amp; Submit</strong>.</p>
+                </section>
+            </div>
+        </div>
+
         <!-- ══ PAGE: Search & Apply ═════════════════════════════ -->
-        <div id="page-search" class="page-content active">
+        <div id="page-search" class="page-content">
             <div class="dashboard-grid">
 
                 <!-- Sidebar -->
@@ -490,6 +577,7 @@
     <script src="/templates/js/config.js"></script>
     <script src="/templates/js/history.js"></script>
     <script src="/templates/js/setup.js"></script>
+    <script src="/templates/js/coach.js"></script>
     <script>
         // ── Page Tab Switching ─────────────────────────────────
         function switchPage(pageId, btn) {
@@ -498,6 +586,7 @@
             document.getElementById(pageId).classList.add('active');
             if (btn) btn.classList.add('active');
             if (pageId === 'page-history') loadHistory();
+            if (pageId === 'page-coach' && typeof coachRefresh === 'function') coachRefresh();
             if (pageId === 'page-settings') { loadConfig(); refreshCacheStats(); }
         }
 
@@ -518,6 +607,7 @@
             initResume();
             initConfig();
             initSetup();
+            initCoach();
 
             // Route WS log messages to terminal
             onWsMessage(msg => {
