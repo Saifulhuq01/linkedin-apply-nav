@@ -1,0 +1,49 @@
+# Python Compilation Caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+.venv/
+venv/
+env/
+
+# Screenshots, Recordings, and Logs
+*.png
+*.webp
+*.log
+apply_fail_not_found_*.png
+diag_apply_btn.png
+
+# GPG Batch Configs (temp files)
+gpg_params.txt
+
+# Local Environment/Secrets
+.env
+.env.*
+
+# User configuration with secrets (PII + API keys)
+config.local.yaml
+
+# User data (resumes, database)
+data/
+
+# Diagnostic scripts
+diag_*.py
+
+# OS and IDE files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Legacy resume files (should be in data/resumes/)
+*Resume*.pdf
+*Resume*.txt
+
+# Build leftovers
+*.egg-info/
+
+# Local editor/agent settings
+.claude/
