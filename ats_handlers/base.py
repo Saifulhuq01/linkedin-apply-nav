@@ -103,7 +103,7 @@ class BaseATSHandler(ABC):
                     try:
                         await inp.set_input_files(str(resume_path))
                         if broadcast_fn:
-                            await broadcast_fn("✓ Resume uploaded", "success")
+                            await broadcast_fn("Resume uploaded.", "success")
                         await asyncio.sleep(2)
                         return True
                     except Exception:

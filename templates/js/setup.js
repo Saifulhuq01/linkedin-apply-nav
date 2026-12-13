@@ -78,3 +78,7 @@ async function refreshSetupStatus() {
         console.error('Setup status error:', e);
     }
 }
+
+async function stopSearch() {
+    try { await fetch('/api/search/stop', { method: 'POST' }); } catch (e) {}
+}

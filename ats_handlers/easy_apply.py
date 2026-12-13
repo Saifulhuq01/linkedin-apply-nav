@@ -1,408 +1,402 @@
 """
-ats_handlers/easy_apply.py — LinkedIn Easy Apply multi-page handler.
+ats_handlers/easy_apply.py — LinkedIn Easy Apply handler.
+
+Works with LinkedIn's 2026 form (a native <dialog data-testid="dialog">, labels linked by id,
+type-ahead city box) and the older .jobs-easy-apply-modal layout.
+
+Answer order for each empty field:
+  1. Your profile (name, email, phone, city, notice period, CTC, links...)
+  2. An answer you confirmed earlier (answer cache)
+  3. AI suggestion -> you confirm or edit it in the dashboard (never sent unconfirmed)
+Nothing is submitted here: on the last page it stops and waits for "Confirm & Submit".
 """
 
 import asyncio
-import random
 import logging
-from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+import random
+import re
+from typing import Awaitable, Callable, Dict, List, Optional
 
-from ats_handlers.base import BaseATSHandler, ApplyResult, ApplyStatus
+from ats_handlers.base import ApplyResult, ApplyStatus, BaseATSHandler
 
 logger = logging.getLogger("apply_nav.ats.easy_apply")
 
+DIALOG_SELECTOR = "dialog[open], dialog[data-testid='dialog'], [role='dialog'], .jobs-easy-apply-modal"
+SKIP = "__SKIP__"
+CANCEL = "__CANCEL__"
+
+AskFn = Callable[[str, str, List[str], str], Awaitable[str]]
+
+_EXTRACT_FIELDS_JS = r"""root => {
+    const vis = e => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+    const clean = t => (t || '').replace(/\s+/g, ' ').replace(/\s*\*\s*$/, '').trim();
+    const byId = id => { try { return root.querySelector(`label[for="${CSS.escape(id)}"]`); } catch (e) { return null; } };
+    const labelFor = el => {
+        let t = '';
+        if (el.id) { const l = byId(el.id); if (l) t = l.innerText; }
+        if (!t && el.getAttribute('aria-labelledby'))
+            t = el.getAttribute('aria-labelledby').split(/\s+/).map(i => document.getElementById(i)?.innerText || '').join(' ');
+        if (!t) t = el.getAttribute('aria-label') || '';
+        if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
+        if (!t) { const lg = el.closest('fieldset')?.querySelector('legend'); if (lg) t = lg.innerText; }
+        if (!t) t = el.getAttribute('placeholder') || '';
+        return clean(t).split('\n')[0];
+    };
+    let n = 0;
+    const mark = el => { const k = 'an' + Date.now().toString(36) + (n++); el.setAttribute('data-an', k); return k; };
+    const out = [];
+    root.querySelectorAll('input:not([type]), input[type=text], input[type=tel], input[type=email], input[type=number], input[type=url], textarea, select')
+      .forEach(el => {
+        if (!vis(el) || el.disabled || el.readOnly) return;
+        const isSel = el.tagName === 'SELECT';
+        const opts = isSel ? [...el.options].map(o => o.text.trim()).filter(t => t && !/^select( an)? option/i.test(t)) : [];
+        let value = el.value || '';
+        if (isSel) { const o = el.options[el.selectedIndex]; value = (o && el.selectedIndex >= 0 && !/^select( an)? option/i.test(o.text)) ? o.text.trim() : ''; }
+        out.push({ key: mark(el), kind: isSel ? 'select' : (el.tagName === 'TEXTAREA' ? 'textarea' : 'text'),
+            inputType: el.type || 'text', label: labelFor(el), value, options: opts,
+            required: el.required || el.getAttribute('aria-required') === 'true',
+            typeahead: el.getAttribute('data-testid') === 'typeahead-input' || el.getAttribute('role') === 'combobox'
+                || el.getAttribute('aria-autocomplete') === 'list' });
+      });
+    const groups = {};
+    root.querySelectorAll('input[type=radio]').forEach(r => {
+        const g = r.name || r.closest('fieldset')?.id || 'radio';
+        (groups[g] = groups[g] || []).push(r);
+    });
+    Object.values(groups).forEach(rs => {
+        const fs = rs[0].closest('fieldset');
+        const legend = clean(fs?.querySelector('legend')?.innerText || fs?.getAttribute('aria-label') || '').split('\n')[0];
+        const radios = rs.map(r => ({ key: mark(r), checked: r.checked,
+            text: clean(byId(r.id)?.innerText || r.closest('label')?.innerText || r.value) }));
+        const checked = radios.find(r => r.checked);
+        out.push({ key: radios[0].key, kind: 'radio', label: legend, value: checked ? checked.text : '',
+            options: radios.map(r => r.text), radios, required: true });
+    });
+    root.querySelectorAll('input[type=checkbox]').forEach(c => {
+        if (!vis(c) && !vis(c.closest('label')) && !vis(byId(c.id))) return;
+        out.push({ key: mark(c), kind: 'checkbox', label: labelFor(c), value: c.checked ? 'checked' : '',
+            options: [], required: c.required });
+    });
+    const files = [...root.querySelectorAll('input[type=file]')].map(f => mark(f));
+    const errors = [...root.querySelectorAll('[role=alert], .artdeco-inline-feedback--error, [data-test-form-element-error-messages]')]
+        .map(e => clean(e.innerText)).filter(Boolean);
+    const invalid = [...root.querySelectorAll('[aria-invalid=true]')].map(labelFor).filter(Boolean);
+    const progress = clean(root.querySelector('[role=progressbar], progress')?.getAttribute('aria-valuenow')
+        || (root.innerText.match(/\d+\s*\/\s*\d+\s*pages?|\d+%/) || [''])[0]);
+    const heading = clean(root.querySelector('h3, h2')?.innerText || '');
+    return { fields: out, files, errors, invalid, progress, heading };
+}"""
+
 
 class EasyApplyHandler(BaseATSHandler):
-    """Handles LinkedIn Easy Apply multi-page form automation."""
+    """Fills LinkedIn Easy Apply forms page by page, asking you when it isn't sure."""
 
     ats_type = "easy_apply"
 
-    def __init__(self, ws_broadcaster=None, llm_adapter=None, answer_cache=None, resume_manager=None):
+    def __init__(self, ws_broadcaster=None, llm_adapter=None, answer_cache=None, resume_manager=None,
+                 ask_user: Optional[AskFn] = None):
         super().__init__(ws_broadcaster, llm_adapter, answer_cache, resume_manager)
-        # Per-apply HITL event (set by /api/submit-answer)
-        self._question_event: Optional[asyncio.Event] = None
-        self._question_answer: str = ""
-        self._submit_event: Optional[asyncio.Event] = None
+        self.ask_user = ask_user
+        self.page = None  # the page the form ended up on (may be a new tab)
 
-    def set_events(self, question_event: asyncio.Event, submit_event: asyncio.Event):
-        """Inject shared events from the server."""
-        self._question_event = question_event
-        self._submit_event = submit_event
+    # ─── Main flow ────────────────────────────────────────────
 
     async def fill_form(self, page, job_info: dict) -> ApplyResult:
-        """Execute the LinkedIn Easy Apply multi-step flow."""
-        # ── 1. Find Easy Apply button ──────────────────────────
-        apply_btn = await self._find_easy_apply_button(page)
-        if not apply_btn:
-            return ApplyResult(ApplyStatus.FAILED, "No Easy Apply button found")
+        self.page = page
+        button = await self._find_easy_apply_button(page)
+        if not button:
+            return ApplyResult(ApplyStatus.FAILED, "No Easy Apply button on this job (it may be closed or external).")
 
-        await self._emit("Found Easy Apply button — clicking...", "info")
+        await self._emit("Opening the Easy Apply form…", "info")
         await self._mouse_jitter(page)
-        await self._random_delay(1.5, 3.0)
-        await apply_btn.click()
-        await asyncio.sleep(3.0)
+        await self._random_delay(0.8, 1.6)
+        context = page.context
+        pages_before = len(context.pages)
+        await button.click()
 
-        # ── 2. Wait for modal ──────────────────────────────────
-        modal = page.locator("[role='dialog'], .jobs-easy-apply-modal, .artdeco-modal")
-        try:
-            await modal.wait_for(state="visible", timeout=10000)
-            await self._emit("Easy Apply form opened!", "success")
-        except Exception:
-            if "apply" in page.url:
-                modal = page.locator("main, [role='main'], form")
-            else:
-                return ApplyResult(ApplyStatus.FAILED, "Apply form didn't appear")
+        dialog = await self._wait_for_form(page, context, pages_before)
+        if dialog is None:
+            return ApplyResult(ApplyStatus.FAILED, "The Easy Apply form didn't open. LinkedIn may have changed its layout.")
+        await self._emit("Form opened.", "success")
 
-        # ── 3. Multi-page form loop (up to 15 pages) ──────────
-        for step in range(1, 16):
-            if await modal.count() == 0:
-                await self._emit("Form closed unexpectedly.", "warning")
-                break
+        user = job_info.get("user_data", {}) or {}
+        structured = self.resume.get_structured() if self.resume else {}
+        uploaded = False
+        last_signature = None
+        stuck = 0
 
-            try:
-                # Fill the current page
-                n_filled = await self._fill_page(page, job_info)
-                await self._emit(f"Step {step}: filled {n_filled} fields", "info")
+        for step in range(1, 21):
+            await asyncio.sleep(1.0)
+            info = await dialog.evaluate(_EXTRACT_FIELDS_JS)
+            label = info.get("heading") or f"page {step}"
+            await self._emit(f"Page {step}: {label}" + (f" ({info['progress']})" if info.get("progress") else ""), "info")
 
-                await asyncio.sleep(1.5)
+            if info.get("files") and not uploaded:
+                uploaded = await self._maybe_upload_resume(dialog, info["files"])
 
-                # Detect navigation buttons
-                submit_btn = page.get_by_role("button", name="Submit application", exact=False)
-                review_btn = page.get_by_role("button", name="Review", exact=False)
-                next_btn = page.get_by_role("button", name="Next", exact=False)
+            filled = 0
+            for field in info.get("fields", []):
+                result = await self._handle_field(dialog, field, user, structured)
+                if result == CANCEL:
+                    return ApplyResult(ApplyStatus.FAILED, "Cancelled by you.")
+                filled += 1 if result else 0
+            if filled:
+                await self._emit(f"Filled {filled} field(s).", "success")
 
-                if await submit_btn.count() > 0 and await submit_btn.first.is_visible():
-                    # HITL: pause before final submit
-                    await self._emit("✋ Ready to submit! Awaiting user confirmation in dashboard.", "warning")
-                    if self._submit_event:
-                        await self._emit_broadcast_event("paused_for_review", {
-                            "job_id": job_info.get("job_id", ""),
-                            "message": "Application ready. Please confirm submission.",
-                        })
-                    return ApplyResult(ApplyStatus.PENDING_REVIEW, "Awaiting user confirmation")
+            # What can we click?
+            submit = dialog.locator("button").filter(has_text=re.compile(r"^\s*submit( application)?\s*$", re.I))
+            review = dialog.locator("button").filter(has_text=re.compile(r"^\s*review\b", re.I))
+            nxt = dialog.locator("button").filter(has_text=re.compile(r"^\s*(next|continue)\b", re.I))
 
-                elif await review_btn.count() > 0 and await review_btn.first.is_visible():
-                    await self._emit("Clicking Review...", "info")
-                    await self._mouse_jitter(page)
-                    await self._random_delay(1.5, 3.0)
-                    await review_btn.first.click()
-                    await asyncio.sleep(2.0)
+            if await self._visible(submit):
+                await self._emit("Everything is filled. Review it in the browser, then click Confirm & Submit.", "warning")
+                return ApplyResult(ApplyStatus.PENDING_REVIEW, "Ready for your review")
 
-                elif await next_btn.count() > 0 and await next_btn.first.is_visible():
-                    await self._emit(f"Advancing to step {step + 1}...", "info")
-                    await self._mouse_jitter(page)
-                    await self._random_delay(1.5, 3.0)
-                    await next_btn.first.click()
-                    await asyncio.sleep(2.0)
+            target = review if await self._visible(review) else (nxt if await self._visible(nxt) else None)
+            if target is None:
+                if await self._application_sent(self.page):
+                    return ApplyResult(ApplyStatus.SUCCESS, "Application sent")
+                await self._emit("I can't find a Next/Review button. Please finish in the browser window.", "warning")
+                return ApplyResult(ApplyStatus.HITL_REQUIRED, "Couldn't find the next button")
 
-                else:
-                    await self._emit("No navigation button found. Check browser.", "warning")
-                    return ApplyResult(ApplyStatus.PENDING_REVIEW, "Form navigation unclear — browser opened for manual review")
-
-            except Exception as ex:
-                await self._emit(f"Step {step} error: {ex}", "error")
-                logger.exception("EasyApply step %d error", step)
-                return ApplyResult(ApplyStatus.FAILED, f"Error at step {step}: {ex}")
-
-            await asyncio.sleep(random.uniform(1.5, 3.0))
-
-        return ApplyResult(ApplyStatus.PENDING_REVIEW, "Form loop completed — manual review recommended")
-
-    async def _fill_page(self, page, job_info: dict) -> int:
-        """Fill all fields on the current Easy Apply page. Returns number filled."""
-        filled = 0
-
-        # Get user/resume data
-        resume_text = ""
-        structured = {}
-        if self.resume:
-            resume_text = self.resume.get_plain_text()
-            structured = self.resume.get_structured()
-
-        user_config = job_info.get("user_data", {})
-
-        # Upload resume to file inputs
-        if self.resume:
-            pdf_path = None
-            try:
-                from resume_manager import get_resume_pdf_path
-                pdf_path = get_resume_pdf_path()
-            except Exception:
-                pass
-            if pdf_path:
-                await self._upload_resume(page, pdf_path, self.broadcast)
-
-        # Fill known PII fields
-        pii_map = {
-            "input[id*='name']": self._get_name(user_config, structured),
-            "input[id*='phone']": user_config.get("phone", ""),
-            "input[id*='email']": user_config.get("email", ""),
-            "input[id*='city']": user_config.get("city", ""),
-        }
-        for selector, value in pii_map.items():
-            if value:
-                locator = page.locator(selector)
-                cnt = await locator.count()
-                for i in range(min(cnt, 3)):
-                    try:
-                        el = locator.nth(i)
-                        if await el.is_visible():
-                            current = await el.input_value()
-                            if not current:
-                                await self._type_humanlike(el, value)
-                                filled += 1
-                    except Exception:
-                        pass
-
-        # Extract and fill unknown form fields
-        fields = await self._extract_form_fields(page)
-        for field in fields:
-            label = field.get("labelText", "")
-            field_type = field.get("type", "text")
-            element_id = field.get("elementId")
-            current_val = field.get("currentValue")
-
-            # Skip pre-filled
-            if current_val and field_type in ("text", "textarea"):
+            signature = (info.get("heading"), info.get("progress"), len(info.get("fields", [])))
+            stuck = stuck + 1 if signature == last_signature else 0
+            last_signature = signature
+            if stuck >= 1:
+                problems = info.get("errors") or info.get("invalid") or ["something on this page"]
+                answer = await self._ask(
+                    "LinkedIn won't go to the next page. Please fix this in the browser window, then press Continue: "
+                    + "; ".join(problems[:4]), "Continue", ["Continue"], "confirm")
+                if answer == CANCEL:
+                    return ApplyResult(ApplyStatus.FAILED, "Cancelled by you.")
+                stuck = 0
+                last_signature = None
                 continue
 
-            # Try PII match
-            val = self._match_pii(label.lower(), user_config, structured)
-            if val:
-                if element_id:
-                    try:
-                        locator = page.locator(f"#{element_id}")
-                        if await locator.count() > 0:
-                            await self._type_humanlike(locator.first, val)
-                            filled += 1
-                    except Exception:
-                        pass
-                await self._emit(f"✓ {label} → {val}", "success")
-                continue
+            await self._mouse_jitter(self.page)
+            await self._random_delay(0.8, 1.8)
+            await target.first.click()
+            await asyncio.sleep(1.5)
 
-            # Unknown field — get AI answer
-            if self.llm:
-                options = [r.get("text", "") for r in field.get("radios", [])]
-                try:
-                    ai_answer = await self.llm.answer_question(label, options, structured)
-                except Exception as e:
-                    logger.debug("AI answer failed: %s", e)
-                    ai_answer = ""
+        return ApplyResult(ApplyStatus.HITL_REQUIRED, "The form has more pages than expected — please finish in the browser.")
 
-                if ai_answer:
-                    # Broadcast HITL question with AI suggestion
-                    await self._emit_broadcast_event("paused_for_question", {
-                        "question": label,
-                        "suggested": ai_answer,
-                        "options": options,
-                        "field_type": field_type,
-                        "question_hash": self._hash_question(label),
-                    })
-                    await self._emit(f"⏸ Waiting for answer to: '{label}'", "system")
-
-                    # Wait for user to confirm via asyncio Event
-                    if self._question_event:
-                        self._question_event.clear()
-                        await self._question_event.wait()
-                        confirmed_answer = self._question_answer or ai_answer
-                    else:
-                        confirmed_answer = ai_answer
-
-                    # Fill the field
-                    await self._fill_field(page, field, confirmed_answer)
-                    filled += 1
-
-        return filled
-
-    async def _fill_field(self, page, field: dict, answer: str) -> None:
-        """Fill a specific form field with the given answer."""
-        field_type = field.get("type", "text")
-        element_id = field.get("elementId")
-
-        if field_type in ("text", "textarea") and element_id:
-            locator = page.locator(f"#{element_id}")
-            if await locator.count() > 0:
-                await self._type_humanlike(locator.first, answer)
-
-        elif field_type == "select" and element_id:
-            locator = page.locator(f"#{element_id}")
-            if await locator.count() > 0:
-                try:
-                    await locator.first.select_option(label=answer)
-                except Exception:
-                    try:
-                        await locator.first.select_option(value=answer)
-                    except Exception:
-                        pass
-
-        elif field_type == "radio":
-            radios = field.get("radios", [])
-            target_id = None
-            for r in radios:
-                if r.get("text", "").lower() == answer.lower() or answer.lower() in r.get("text", "").lower():
-                    target_id = r.get("id")
-                    break
-            if not target_id and radios:
-                target_id = radios[0].get("id")
-            if target_id:
-                try:
-                    await page.locator(f"label[for='{target_id}']").click()
-                except Exception:
-                    pass
-
-        elif field_type == "checkbox" and element_id:
-            if any(k in answer.lower() for k in ["yes", "true", "agree", "check"]):
-                try:
-                    await page.locator(f"#{element_id}").check()
-                except Exception:
-                    pass
+    # ─── Opening the form ─────────────────────────────────────
 
     async def _find_easy_apply_button(self, page):
-        """Find the Easy Apply button or link. Returns a locator or None."""
-        # Try aria-label containing "Easy Apply"
-        locators = [
+        candidates = [
             page.locator("button[aria-label*='Easy Apply']"),
-            page.locator("button:has-text('Easy Apply')"),
             page.locator("a[href*='openSDUIApplyFlow=true']"),
-            page.locator("[data-job-id] button"),
+            page.locator("button:has-text('Easy Apply'), a:has-text('Easy Apply')"),
         ]
-        for loc in locators:
-            try:
-                cnt = await loc.count()
-                for i in range(cnt):
-                    el = loc.nth(i)
-                    if await el.is_visible():
-                        return el
-            except Exception:
-                pass
+        for loc in candidates:
+            for i in range(4):
+                try:
+                    if await loc.nth(i).is_visible():
+                        return loc.nth(i)
+                except Exception:
+                    break
         return None
 
-    async def _extract_form_fields(self, page) -> list:
-        """Extract visible form fields from the current Easy Apply step."""
-        return await page.evaluate("""() => {
-            const fields = [];
-            document.querySelectorAll('.fb-dash-form-element, fieldset, .jobs-easy-apply-form-section').forEach((el, i) => {
-                const lbl = el.querySelector('label, legend, .fb-dash-form-element__label, .fb-form-element-label');
-                if (!lbl) return;
-                const t = el.querySelector('input[type="text"], input[type="tel"], input[type="email"], input[type="number"]');
-                const ta = el.querySelector('textarea');
-                const sel = el.querySelector('select');
-                const radios = Array.from(el.querySelectorAll('input[type="radio"]')).map(r => ({
-                    value: r.value,
-                    text: (el.querySelector(`label[for="${r.id}"]`) || r.parentElement)?.innerText?.trim() || r.value,
-                    id: r.id,
-                }));
-                const cb = el.querySelector('input[type="checkbox"]');
-                fields.push({
-                    index: i,
-                    labelText: lbl.innerText.trim(),
-                    type: t ? 'text' : (ta ? 'textarea' : (sel ? 'select' : (radios.length ? 'radio' : (cb ? 'checkbox' : 'unknown')))),
-                    elementId: t?.id || ta?.id || sel?.id || cb?.id || null,
-                    radios,
-                    currentValue: t?.value || ta?.value || sel?.value || (cb ? cb.checked : null),
-                });
-            });
-            return fields;
-        }""")
+    async def _wait_for_form(self, page, context, pages_before: int):
+        """The form may open as a dialog on this page, or on a new page/tab."""
+        for _ in range(24):  # ~12 s
+            await asyncio.sleep(0.5)
+            candidates = [page]
+            if len(context.pages) > pages_before:
+                candidates = list(reversed(context.pages))
+            for p in candidates:
+                loc = p.locator(DIALOG_SELECTOR)
+                try:
+                    for i in range(3):
+                        d = loc.nth(i)
+                        if await d.is_visible() and await d.locator("input, select, textarea").first.is_visible():
+                            self.page = p
+                            return d
+                    if "/apply" in p.url and await p.locator("form").first.is_visible():
+                        self.page = p
+                        return p.locator("form").first
+                except Exception:
+                    continue
+        return None
 
-    def _match_pii(self, label_lower: str, user_config: dict, structured: dict) -> str:
-        """Match label to PII value from user config or structured resume."""
-        name_parts = (structured.get("name", "") or user_config.get("name", "")).split()
-        first = name_parts[0] if name_parts else user_config.get("first_name", "")
-        last = name_parts[-1] if len(name_parts) > 1 else user_config.get("last_name", "")
+    # ─── Fields ───────────────────────────────────────────────
 
-        pii_map = [
-            (["first name", "given name"], first),
-            (["last name", "surname", "family name"], last),
-            (["email"], user_config.get("email", "") or structured.get("email", "")),
-            (["phone", "mobile", "telephone"], user_config.get("phone", "") or structured.get("phone", "")),
-            (["city", "location"], user_config.get("city", "")),
+    async def _handle_field(self, dialog, field: dict, user: dict, structured: dict):
+        """Returns True if filled, False if left alone, CANCEL if the user cancelled."""
+        label = field.get("label") or ""
+        if field.get("value") or not label:
+            return False
+
+        answer, source = self._profile_answer(label, field, user, structured), "profile"
+        if not answer and self.cache:
+            answer, source = (self.cache.get(label) or ""), "saved"
+        if not answer:
+            if not field.get("required") and field["kind"] != "radio":
+                return False
+            suggestion = ""
+            if self.llm:
+                try:
+                    profile = {**structured, **{k: v for k, v in user.items() if v}}
+                    suggestion = await self.llm.answer_question(label, field.get("options", []), profile, use_cache=False)
+                except TypeError:
+                    suggestion = await self.llm.answer_question(label, field.get("options", []), structured)
+                except Exception as e:
+                    logger.debug("AI suggestion failed: %s", e)
+            answer = await self._ask(label, suggestion, field.get("options", []), field["kind"])
+            if answer == CANCEL:
+                return CANCEL
+            if not answer or answer == SKIP:
+                await self._emit(f"Left for you to fill in the browser: {label}", "warning")
+                return False
+            source = "you"
+
+        ok = await self._fill(dialog, field, answer)
+        if ok:
+            shown = answer if len(answer) < 60 else answer[:57] + "…"
+            await self._emit(f"{label} → {shown}  ({source})", "info")
+        return ok
+
+    def _profile_answer(self, label: str, field: dict, user: dict, structured: dict) -> str:
+        l = label.lower()
+        name = (user.get("name") or structured.get("name") or "").split()
+        first = user.get("first_name") or (name[0] if name else "")
+        last = user.get("last_name") or (name[-1] if len(name) > 1 else "")
+        phone = re.sub(r"^\+?91[\s-]*", "", user.get("phone") or structured.get("phone") or "").strip()
+        if "country code" in l or "country/region" in l:
+            raw = user.get("phone") or structured.get("phone") or ""
+            return "India (+91)" if re.match(r"^\s*(\+?91)", raw) else ""
+        rules = [
+            (("first name", "given name"), first),
+            (("last name", "surname", "family name"), last),
+            (("full name",), f"{first} {last}".strip()),
+            (("email",), user.get("email") or structured.get("email")),
+            (("mobile phone", "phone number", "mobile number", "phone"), phone),
+            (("city", "location"), user.get("city")),
+            (("linkedin",), user.get("linkedin_url")),
+            (("github", "portfolio", "website"), user.get("github_url")),
+            (("notice period",), user.get("notice_period")),
+            (("current ctc", "current salary", "current compensation"), user.get("current_ctc")),
+            (("expected ctc", "expected salary", "expected compensation", "salary expectation"), user.get("expected_ctc")),
         ]
-        for keywords, value in pii_map:
-            if value and any(kw in label_lower for kw in keywords):
-                return value
+        for keys, value in rules:
+            if value and any(k in l for k in keys):
+                # "Years of experience with Kafka" is not total experience — never auto-answer those.
+                return str(value)
+        if user.get("years_of_experience") and re.search(r"(total|overall|how many years of (work|professional) experience)", l):
+            return str(user["years_of_experience"])
         return ""
 
-    def _get_name(self, user_config: dict, structured: dict) -> str:
-        name = structured.get("name", "") or ""
-        if not name:
-            first = user_config.get("first_name", "")
-            last = user_config.get("last_name", "")
-            name = f"{first} {last}".strip()
-        return name
+    async def _fill(self, dialog, field: dict, answer: str) -> bool:
+        kind = field["kind"]
+        try:
+            if kind == "radio":
+                choice = self._best_option(answer, [r["text"] for r in field.get("radios", [])])
+                if choice is None:
+                    return False
+                key = field["radios"][choice]["key"]
+                el = dialog.locator(f"[data-an='{key}']")
+                rid = await el.get_attribute("id")
+                lab = dialog.locator(f"label[for='{rid}']") if rid else None
+                if lab is not None and await lab.count():
+                    await lab.first.click()
+                else:
+                    await el.check(force=True)
+                return True
+            el = dialog.locator(f"[data-an='{field['key']}']").first
+            if kind == "select":
+                choice = self._best_option(answer, field.get("options", []))
+                if choice is None:
+                    return False
+                await el.select_option(label=field["options"][choice])
+                return True
+            if kind == "checkbox":
+                if re.search(r"\b(yes|true|agree|i do|checked)\b", answer, re.I):
+                    await el.check(force=True)
+                    return True
+                return False
+            await el.click()
+            await el.fill("")
+            await el.type(answer, delay=random.randint(25, 60))
+            if field.get("typeahead"):
+                await asyncio.sleep(1.5)
+                option = self.page.get_by_role("option").first
+                if await option.count():
+                    await option.click()
+                else:
+                    await el.press("ArrowDown")
+                    await el.press("Enter")
+            return True
+        except Exception as e:
+            logger.debug("Fill failed for %s: %s", field.get("label"), e)
+            return False
 
     @staticmethod
-    def _hash_question(question: str) -> str:
-        import hashlib, re
-        normalized = re.sub(r"[^\w\s]", "", question.lower().strip())
-        return hashlib.md5(normalized.encode()).hexdigest()
+    def _best_option(answer: str, options: List[str]) -> Optional[int]:
+        a = answer.strip().lower()
+        if not options:
+            return None
+        for i, o in enumerate(options):
+            if o.strip().lower() == a:
+                return i
+        for i, o in enumerate(options):
+            if a and (a in o.lower() or o.lower() in a):
+                return i
+        return None
 
-    async def _emit_broadcast_event(self, event_type: str, data: dict) -> None:
-        """Broadcast a structured WebSocket event."""
-        if self.broadcast:
-            try:
-                # The server's broadcast_json is passed as broadcast fn
-                # We encode the event as a log message with JSON prefix for now
-                import json as _json
-                msg = _json.dumps({"__event": event_type, **data})
-                await self.broadcast(f"__WS_EVENT__{msg}", "event")
-            except Exception:
-                pass
+    async def _maybe_upload_resume(self, dialog, file_keys: List[str]) -> bool:
+        try:
+            from resume_manager import get_resume_pdf_path
+            pdf = get_resume_pdf_path()
+        except Exception:
+            pdf = None
+        if not pdf or not pdf.exists():
+            return False
+        try:
+            await dialog.locator(f"[data-an='{file_keys[0]}']").set_input_files(str(pdf))
+            await self._emit(f"Uploaded your active resume ({pdf.name}).", "success")
+            await asyncio.sleep(2)
+            return True
+        except Exception as e:
+            logger.debug("Resume upload failed: %s", e)
+            return False
+
+    # ─── Helpers ──────────────────────────────────────────────
+
+    async def _ask(self, question: str, suggested: str, options: List[str], kind: str) -> str:
+        if not self.ask_user:
+            return SKIP
+        return await self.ask_user(question, suggested or "", options or [], kind)
+
+    @staticmethod
+    async def _visible(loc) -> bool:
+        try:
+            return await loc.first.is_visible()
+        except Exception:
+            return False
+
+    @staticmethod
+    async def _application_sent(page) -> bool:
+        try:
+            return await page.get_by_text(re.compile(r"application (was )?sent|your application was submitted", re.I)).count() > 0
+        except Exception:
+            return False
+
+    async def submit(self) -> bool:
+        """Click the final Submit button (only called after you confirm in the dashboard)."""
+        page = self.page
+        if page is None:
+            return False
+        btn = page.locator(DIALOG_SELECTOR).locator("button").filter(has_text=re.compile(r"^\s*submit( application)?\s*$", re.I))
+        if not await self._visible(btn):
+            btn = page.locator("button").filter(has_text=re.compile(r"submit application", re.I))
+        if not await self._visible(btn):
+            return False
+        await self._mouse_jitter(page)
+        await self._random_delay(1.0, 2.0)
+        await btn.first.click()
+        await asyncio.sleep(4)
+        return True
 
     async def cleanup(self, page, broadcast_fn=None) -> None:
-        """Close Easy Apply modal if open."""
-        try:
-            close_btn = page.locator(
-                "button[aria-label='Dismiss'], button[aria-label='Close'], .artdeco-modal__dismiss"
-            )
-            if await close_btn.count() > 0:
-                await close_btn.first.click()
-                await asyncio.sleep(1)
-            discard_btn = page.get_by_role("button", name="Discard", exact=False)
-            if await discard_btn.count() > 0:
-                await discard_btn.first.click()
-                await asyncio.sleep(1)
-        except Exception:
-            await super().cleanup(page, broadcast_fn)
-
-    # ─── Legacy fill_form signature (used by existing dashboard) ──────────────
-
-    async def fill_form_legacy(
-        self, page, user_data: dict, resume_pdf_path: Path,
-        resume_text: str, llm, broadcast, question_callback=None,
-    ):
-        """Legacy signature for backward compatibility with job_applier_dashboard.py."""
-        # Build a minimal job_info dict
-        job_info = {"user_data": user_data}
-        self.broadcast = broadcast
-        self.llm = llm
-
-        # Set a simple question callback bridge
-        result = await self._fill_form_with_callback(
-            page, job_info, resume_pdf_path, resume_text, question_callback
-        )
-        return result
-
-    async def _fill_form_with_callback(
-        self, page, job_info: dict, resume_pdf_path: Path,
-        resume_text: str, question_callback=None,
-    ):
-        """Fill form using legacy question_callback interface."""
-        # Delegate to fill_form but wire up a legacy callback
-        from ats_router import ApplyResult as LegacyResult
-
-        result = await self.fill_form(page, job_info)
-
-        # Map to legacy ApplyResult shape
-        status_map = {
-            ApplyStatus.SUCCESS: "applied",
-            ApplyStatus.PENDING_REVIEW: "review",
-            ApplyStatus.FAILED: "failed",
-            ApplyStatus.HITL_REQUIRED: "manual_needed",
-        }
-        return LegacyResult(
-            status=status_map.get(result.status, "failed"),
-            ats_type=self.ats_type,
-            message=result.message,
-        )
+        """Nothing to do: the browser is closed after each application."""
+        return None

@@ -98,10 +98,10 @@ function displayJobs(jobs) {
 
         card.innerHTML = `
             <div class="job-info">
-                <span class="job-title" title="${job.title}">${job.title}</span>
-                <span class="job-company">${job.company}</span>
+                <span class="job-title" title="${esc(job.title)}">${esc(job.title)}</span>
+                <span class="job-company">${esc(job.company)}</span>
                 <span class="job-meta">
-                    ${job.location}
+                    ${esc(job.location)}
                     <span class="ats-badge ${atsClass}">${atsLabel}</span>
                     ${appliedBadge}
                 </span>
@@ -149,13 +149,13 @@ function renderJobDetail(job) {
     if (analysis) {
         const matchedSkills = analysis.matched_skills || [];
         const missingSkills = analysis.skill_gaps || analysis.missing_skills || [];
-        const matchedTags = matchedSkills.map(s => `<span class="skill-tag match">${s}</span>`).join('');
-        const missingTags = missingSkills.map(s => `<span class="skill-tag gap">${s}</span>`).join('');
+        const matchedTags = matchedSkills.map(s => `<span class="skill-tag match">${esc(s)}</span>`).join('');
+        const missingTags = missingSkills.map(s => `<span class="skill-tag gap">${esc(s)}</span>`).join('');
 
         analysisHTML = `
             <div class="glass-card" style="background: rgba(0,0,0,0.15); border: 1px solid rgba(255,255,255,0.02); margin-top: 1rem;">
                 <h4 style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.5rem;">MATCH RATIONALE</h4>
-                <p style="font-size: 0.9rem; line-height: 1.4; color: var(--text-secondary); margin-bottom: 1rem;">${analysis.rationale}</p>
+                <p style="font-size: 0.9rem; line-height: 1.4; color: var(--text-secondary); margin-bottom: 1rem;">${esc(analysis.rationale || '')}</p>
                 <h4 style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.25rem;">SKILLS IDENTIFIED</h4>
                 <div class="skills-grid" style="margin-bottom: 1rem;">${matchedTags || '<span style="font-size: 0.8rem; color: var(--text-muted)">None parsed</span>'}</div>
                 <h4 style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.25rem;">SKILL GAPS</h4>
@@ -163,7 +163,7 @@ function renderJobDetail(job) {
                 <h4 style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.5rem;">AI PERSONALIZED OUTREACH</h4>
                 <div class="outreach-box">
                     <button class="copy-btn" onclick="copyOutreach()">Copy Note</button>
-                    <div class="outreach-text" id="outreach-note-text">${analysis.outreach_note || 'N/A'}</div>
+                    <div class="outreach-text" id="outreach-note-text">${esc(analysis.outreach_note || 'N/A')}</div>
                 </div>
             </div>
         `;
@@ -191,15 +191,18 @@ function renderJobDetail(job) {
         <div class="detail-header">
             <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;">
                 <div>
-                    <div class="detail-title" title="${job.title}">${job.title}</div>
-                    <div class="detail-company">${job.company}</div>
+                    <div class="detail-title" title="${esc(job.title)}">${esc(job.title)}</div>
+                    <div class="detail-company">${esc(job.company)}</div>
                 </div>
-                <button class="btn btn-success" id="apply-job-btn" onclick="startEasyApply('${job.job_id}')" style="flex-shrink: 0;" ${applyBtnDisabled}>
-                    ${applyBtnText}
-                </button>
+                <div style="display:flex; gap:0.5rem; flex-shrink:0;">
+                    <button class="btn btn-secondary" onclick="findPeople('${esc(job.job_id)}')">Find people</button>
+                    <button class="btn btn-success" id="apply-job-btn" onclick="startEasyApply('${esc(job.job_id)}')" ${applyBtnDisabled}>
+                        ${applyBtnText}
+                    </button>
+                </div>
             </div>
             <div class="detail-meta">
-                <span>${job.location}</span>
+                <span>${esc(job.location)}</span>
                 <span>Job ID: ${job.job_id}</span>
             </div>
         </div>
@@ -207,7 +210,7 @@ function renderJobDetail(job) {
         <div>
             <h4 style="font-size: 0.85rem; font-weight: 600; color: var(--text-secondary); margin-bottom: 0.5rem;">DESCRIPTION SNIPPET</h4>
             <p style="font-size: 0.85rem; line-height: 1.5; color: var(--text-secondary); white-space: pre-line; max-height: 250px; overflow-y: auto; background: rgba(0,0,0,0.1); padding: 0.75rem; border-radius: 0.5rem;">
-                ${job.description || 'N/A'}
+                ${esc(job.description || 'N/A')}
             </p>
         </div>
     `;
@@ -369,11 +372,13 @@ async function pollSessionHealth() {
                     text.innerText = `Session: Cooldown (${data.remaining_cooldown_seconds}s)`;
                 } else if (data.session_valid) {
                     dot.style.background = '#10b981';
-                    text.innerText = 'Session: Active';
+                    text.innerText = 'LinkedIn: connected';
                 } else {
                     dot.style.background = '#ef4444';
-                    text.innerText = 'Session: Inactive / Expired';
+                    text.innerText = 'LinkedIn: not signed in';
                 }
+                const connect = document.getElementById('connect-linkedin-btn');
+                if (connect) connect.hidden = !!data.session_valid && !data.circuit_open;
             }
         } else {
             if (dot && text) {

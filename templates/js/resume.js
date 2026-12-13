@@ -65,7 +65,7 @@ async function handleResumeFile(file) {
             const data = await res.json();
             const resume = data.resume;
             zone.innerHTML = `
-                <div class="upload-icon">✅</div>
+                <div class="upload-icon ok"><svg class="ico" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg></div>
                 <div class="upload-text" style="color:var(--success);">${resume.original_name} uploaded!</div>
                 <div class="upload-hint">Resume is now active.</div>
             `;
@@ -85,7 +85,7 @@ async function handleResumeFile(file) {
 function showUploadError(msg) {
     const zone = document.getElementById('upload-zone');
     zone.innerHTML = `
-        <div class="upload-icon">❌</div>
+        <div class="upload-icon err"><svg class="ico" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg></div>
         <div class="upload-text" style="color:var(--error);">${msg}</div>
         <div class="upload-hint" style="cursor:pointer; color:var(--accent);" onclick="resetUploadZone()">Click to try again</div>
     `;
@@ -94,7 +94,7 @@ function showUploadError(msg) {
 function resetUploadZone() {
     const zone = document.getElementById('upload-zone');
     zone.innerHTML = `
-        <div class="upload-icon">📄</div>
+        <div class="upload-icon"><svg class="ico" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg></div>
         <div class="upload-text">Drop resume PDF or click to browse</div>
         <div class="upload-hint">PDF only, max 10MB</div>
     `;

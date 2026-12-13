@@ -99,7 +99,7 @@ class WorkdayHandler(BaseATSHandler):
             submit_btn = page.locator("[data-automation-id='bottom-navigation-finish-btn']")
 
             if await submit_btn.count() > 0 or await review_btn.count() > 0:
-                await self._emit("✋ Workday review/submit step — awaiting user confirmation.", "warning")
+                await self._emit("Workday review step — waiting for you to confirm.", "warning")
                 return ApplyResult(ApplyStatus.PENDING_REVIEW, "Workday form complete — awaiting user confirmation")
 
             if await next_btn.count() > 0 and await next_btn.first.is_visible():
@@ -107,8 +107,11 @@ class WorkdayHandler(BaseATSHandler):
                 await self._random_delay(1.5, 3.0)
                 await next_btn.first.click()
             else:
-                await self._emit("No Workday navigation button found — opening for manual review.", "warning")
-                return ApplyResult(ApplyStatus.PENDING_REVIEW, "Workday: no next button found — manual review required")
+                await self._emit("Workday usually asks you to sign in or create an account first. "
+                                 "Please continue in the browser window.", "warning")
+                return ApplyResult(ApplyStatus.HITL_REQUIRED,
+                                   "Workday needs you here: sign in / create an account, finish the form and submit it, "
+                                   "then click \"I submitted it\".")
 
         return ApplyResult(ApplyStatus.PENDING_REVIEW, "Workday: max steps reached — manual review")
 
@@ -151,7 +154,7 @@ class WorkdayHandler(BaseATSHandler):
                     if val:
                         await self._type_humanlike(el, val)
                         filled += 1
-                        await self._emit(f"✓ {label or 'field'} → {val}", "success")
+                        await self._emit(f"{label or 'field'} → {val}", "success")
                     elif self.llm and label:
                         try:
                             structured_data = structured or {}

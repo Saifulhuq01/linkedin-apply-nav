@@ -86,7 +86,7 @@ async def interactive_login(
                 has_cookie = any(c["name"] == "li_at" for c in cookies)
                 if has_cookie and is_logged_in_url(page.url):
                     await asyncio.sleep(3)  # let the profile flush cookies to disk
-                    await say("✓ Signed in to LinkedIn. Session saved.", "success")
+                    await say("Signed in to LinkedIn. Session saved.", "success")
                     return True
 
             await say("Timed out waiting for LinkedIn sign-in.", "error")

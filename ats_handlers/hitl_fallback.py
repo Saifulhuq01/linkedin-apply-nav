@@ -91,7 +91,7 @@ class HITLFallbackHandler(BaseATSHandler):
                 filled = await self._fill_by_id_or_name(page, field_id, field_name, field_type, value)
                 if filled:
                     fields_prefilled += 1
-                    await self._emit(f"✓ Pre-filled '{label}' → '{value}'", "success")
+                    await self._emit(f"Pre-filled '{label}' → '{value}'", "success")
                 else:
                     fields_requiring_human += 1
             else:
@@ -102,7 +102,7 @@ class HITLFallbackHandler(BaseATSHandler):
             f"Browser opened. Pre-filled {fields_prefilled} fields. "
             f"{fields_requiring_human} fields require manual input."
         )
-        await self._emit(f"🤖 HITL Active: {summary}", "warning")
+        await self._emit(f"Your turn: {summary}", "warning")
         await self._emit("Please complete the remaining fields in the browser window.", "warning")
 
         return ApplyResult(

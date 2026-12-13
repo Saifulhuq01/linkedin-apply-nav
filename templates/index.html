@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>APPLY-NAV // LinkedIn Job Application Dashboard</title>
+    <title>Apply-Nav</title>
     <meta name="description"
         content="Apply-Nav: AI-powered LinkedIn job application automation with resume matching, multi-ATS support, and human-in-the-loop safety.">
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -31,7 +31,7 @@
             <div class="system-status">
                 <!-- Circuit Breaker Warning -->
                 <div id="circuit-banner" class="warning-banner">
-                    ⚡ Circuit breaker open — session failed repeatedly. Please re-login.
+                    LinkedIn sign-in failed several times in a row. Paused for 5 minutes — then click Connect LinkedIn.
                 </div>
                 <!-- Session Status -->
                 <div style="display:flex; align-items:center; gap:0.5rem;">
@@ -56,7 +56,7 @@
         <div id="setup-banner" class="glass-card"
             style="display:none; margin-bottom:1.5rem; border-color:rgba(245,158,11,0.3); background:rgba(245,158,11,0.04);">
             <div style="display:flex; align-items:flex-start; gap:1rem;">
-                <span style="font-size:1.5rem;">🧭</span>
+                <span class="banner-ico"><svg class="ico" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg></span>
                 <div style="flex:1;">
                     <strong style="color:var(--warning);">Getting started</strong>
                     <p style="font-size:0.85rem; color:var(--text-secondary); margin-top:0.25rem;">
@@ -69,11 +69,11 @@
 
         <!-- ══ PAGE TABS ════════════════════════════════════════ -->
         <div class="page-tabs">
-            <button class="page-tab active" id="tab-coach" onclick="switchPage('page-coach', this)">🎯 Career Coach</button>
-            <button class="page-tab" id="tab-search" onclick="switchPage('page-search', this)">🔍 Search &amp;
+            <button class="page-tab active" id="tab-coach" onclick="switchPage('page-coach', this)"><svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg> Career Coach</button>
+            <button class="page-tab" id="tab-search" onclick="switchPage('page-search', this)"><svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg> Search &amp;
                 Apply</button>
-            <button class="page-tab" id="tab-history" onclick="switchPage('page-history', this)">📊 History</button>
-            <button class="page-tab" id="tab-settings" onclick="switchPage('page-settings', this)">⚙️ Settings</button>
+            <button class="page-tab" id="tab-history" onclick="switchPage('page-history', this)"><svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg> History</button>
+            <button class="page-tab" id="tab-settings" onclick="switchPage('page-settings', this)"><svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg> Settings</button>
         </div>
 
         <!-- ══ PAGE: Career Coach ══════════════════════════════ -->
@@ -141,7 +141,8 @@
                     <p class="coach-hint" id="coach-jobs-hint">Searches LinkedIn for your role and ranks every job against your resume.</p>
                     <div class="coach-actions">
                         <button class="btn btn-primary" id="coach-find-btn" onclick="coachFindJobs()">Find matching jobs</button>
-                        <label class="coach-check"><input type="checkbox" id="coach-easy-only" checked> Easy Apply only</label>
+                        <button class="btn btn-danger" id="coach-stop-btn" onclick="stopSearch()" hidden>Stop search</button>
+                        <label class="coach-check"><input type="checkbox" id="coach-easy-only"> Easy Apply only</label>
                         <select id="coach-date" class="form-control" style="width:auto;">
                             <option value="r604800">Past week</option>
                             <option value="r86400">Past 24 hours</option>
@@ -220,18 +221,20 @@
                     <div class="glass-card">
                         <h3
                             style="font-size:0.75rem; font-weight:700; letter-spacing:0.1em; text-transform:uppercase; color:var(--text-secondary); margin-bottom:1rem;">
-                            SAVED PROFILES</h3>
+                            SAVED SEARCHES</h3>
+                        <p class="hint" style="margin:-0.5rem 0 0.75rem;">Save the keywords and location above to run the
+                            same search again with one click. (Your personal details live in Settings.)</p>
                         <div class="form-group">
-                            <label for="profile-selector">Select Profile</label>
+                            <label for="profile-selector">Saved search</label>
                             <select id="profile-selector" class="form-control">
-                                <option value="">-- Select a Profile --</option>
+                                <option value="">No search selected</option>
                             </select>
                         </div>
                         <div style="display:flex; gap:0.5rem; margin-top:0.75rem;">
                             <button class="btn btn-primary" id="run-profile-btn" style="flex:1;" disabled
                                 onclick="runSearchProfile()">Run</button>
                             <button class="btn btn-danger" id="delete-profile-btn" style="padding:0 0.75rem;"
-                                title="Delete Profile" disabled onclick="deleteSearchProfile()">🗑️</button>
+                                title="Delete Profile" disabled onclick="deleteSearchProfile()"><svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg></button>
                         </div>
                         <hr style="border:0; border-top:1px solid var(--border); margin:1rem 0;">
                         <div class="form-group">
@@ -264,7 +267,7 @@
                         <div id="tab-resume" class="tab-panel">
                             <div id="upload-zone" class="upload-zone" style="margin-top:0.5rem;"
                                 onclick="document.getElementById('resume-file-input').click()">
-                                <div class="upload-icon">📄</div>
+                                <div class="upload-icon"><svg class="ico" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg></div>
                                 <div class="upload-text">Drop resume PDF or click to browse</div>
                                 <div class="upload-hint">PDF only, max 10MB</div>
                             </div>
@@ -473,13 +476,15 @@
                 <div class="form-group">
                     <label for="cfg-gemini-key">Gemini API Key</label>
                     <input type="password" id="cfg-gemini-key" class="form-control" style="max-width:480px;"
-                        placeholder="Paste your Gemini API key here">
+                        placeholder="Paste your Gemini API key here" autocomplete="off">
+                    <span class="hint" id="cfg-key-state">Free key: aistudio.google.com → Get API key → Create API key.</span>
                 </div>
-                <div style="margin-top:1rem; display:flex; gap:0.75rem;">
-                    <button class="btn btn-primary" onclick="saveLLMConfig()">Save LLM Config</button>
-                    <span id="llm-save-status"
-                        style="font-size:0.82rem; color:var(--success); align-self:center;"></span>
+                <div style="margin-top:1rem; display:flex; gap:0.75rem; flex-wrap:wrap; align-items:center;">
+                    <button class="btn btn-secondary" id="test-key-btn" onclick="testLLMKey()">Test key</button>
+                    <button class="btn btn-primary" onclick="saveLLMConfig()">Save AI settings</button>
+                    <span id="llm-save-status" class="hint"></span>
                 </div>
+                <div id="llm-test-result" class="test-result" hidden></div>
             </div>
 
             <!-- Cache Stats -->
@@ -523,6 +528,25 @@
 
     </div><!-- end .container -->
 
+    <!-- ══ PEOPLE / OUTREACH MODAL ═════════════════════════════ -->
+    <div class="modal-overlay" id="people-modal">
+        <div class="modal-card people-card">
+            <div class="modal-header">
+                <div>
+                    <span class="modal-title">People to contact</span>
+                    <div class="hint" id="people-subtitle"></div>
+                </div>
+                <button class="btn btn-secondary" onclick="closePeople()">Close</button>
+            </div>
+            <div class="modal-body" id="people-body"></div>
+            <div class="modal-footer people-footer">
+                <span class="hint">Nothing is sent automatically. Copy a message, open the profile, and send it yourself.
+                    LinkedIn limits free accounts to a few personalised invites a week, so pick the best 2–3 people.</span>
+                <button class="btn btn-secondary" id="people-refresh-btn" onclick="findPeople(_peopleJobId, true)">Search again</button>
+            </div>
+        </div>
+    </div>
+
     <!-- ══ APPLY CONSOLE MODAL ══════════════════════════════════ -->
     <div class="modal-overlay" id="applier-modal">
         <div class="modal-card">
@@ -549,7 +573,7 @@
 
                 <!-- Review Prompt -->
                 <div class="review-prompt" id="review-prompt">
-                    <strong>✅ Application Ready for Submission</strong>
+                    <strong>Ready to submit</strong>
                     <p>The form has been filled. Please review in the browser window, then click <strong>Confirm &amp;
                             Submit</strong>.</p>
                 </div>
@@ -578,6 +602,7 @@
     <script src="/templates/js/history.js"></script>
     <script src="/templates/js/setup.js"></script>
     <script src="/templates/js/coach.js"></script>
+    <script src="/templates/js/people.js"></script>
     <script>
         // ── Page Tab Switching ─────────────────────────────────
         function switchPage(pageId, btn) {
@@ -608,6 +633,7 @@
             initConfig();
             initSetup();
             initCoach();
+            initPeople();
 
             // Route WS log messages to terminal
             onWsMessage(msg => {

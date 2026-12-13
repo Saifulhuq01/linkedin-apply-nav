@@ -39,7 +39,8 @@ apply-nav/
 │       ├── config.js               # User profile management
 │       ├── history.js              # Application history table
 │       ├── setup.js                # First-run checklist + Connect LinkedIn
-│       └── coach.js                # Career Coach guided flow
+│       ├── coach.js                # Career Coach guided flow
+│       └── people.js               # People to contact + message drafts
 ├── ats_handlers/
 │   ├── base.py                     # Abstract ATS handler
 │   ├── easy_apply.py               # LinkedIn Easy Apply handler
@@ -54,6 +55,7 @@ apply-nav/
 ├── answer_cache.py                 # Cache for screening-question answers
 ├── linkedin_login.py               # One-time LinkedIn sign-in window
 ├── resume_pdf.py                   # Turns resume text into a clean PDF
+├── outreach.py                     # Finds people for a job, drafts messages
 ├── pyproject.toml                  # Dependencies (installed by uv)
 ├── config.yaml                     # Configuration template (committed)
 ├── config.local.yaml               # Your config with secrets (gitignored)
@@ -110,6 +112,23 @@ The first tab walks you through everything in order:
 6. **Apply** — one click opens the application; you confirm before anything is submitted.
 
 Without an AI key, steps 3–4 fall back to basic checks and manual editing.
+
+## 🤝 People to contact (for any job — Easy Apply or company site)
+
+Most jobs are applied for on the company's own site (Workday, Greenhouse…). For those, reaching the right person
+matters more than the form. Click **People** on any job and Apply-Nav:
+
+- reads the job's *hiring team* / *people you can reach out to* box,
+- searches the company's LinkedIn People page for **recruiters / HR**, **engineering leaders** (managers, directors, CTO/VP)
+  and **senior engineers** — your city first — and keeps only people whose headline actually fits,
+- drafts for each person a **connection note (≤ 200 characters)** and a **personal message**, using only facts from your resume.
+
+Nothing is sent automatically: copy the text, open the profile, and send it yourself.
+
+## 🔑 Checking your AI key
+
+Settings → AI provider → **Test key** makes one tiny request and tells you plainly whether the key works,
+is invalid, or has hit today's free limit.
 
 ---
 

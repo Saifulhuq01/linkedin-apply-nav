@@ -34,6 +34,12 @@ async function loadConfig() {
 
         const llm = cfg.llm || {};
         set('cfg-llm-provider', llm.provider || 'gemini');
+        const keyState = document.getElementById('cfg-key-state');
+        if (keyState) {
+            keyState.textContent = llm.key_set
+                ? `A key is saved (ending ${llm.key_masked.replace('...', '')}). Paste a new one only to replace it.`
+                : 'Free key: aistudio.google.com → Get API key → Create API key.';
+        }
 
         refreshSetupStatus();
 
@@ -74,7 +80,7 @@ async function saveConfig() {
         });
         if (res.ok) {
             if (statusEl) {
-                statusEl.textContent = '✓ Saved!';
+                statusEl.textContent = 'Saved';
                 setTimeout(() => { statusEl.textContent = ''; }, 3000);
             }
             refreshSetupStatus();
@@ -110,10 +116,14 @@ async function saveLLMConfig() {
         });
         if (res.ok) {
             if (statusEl) {
-                statusEl.textContent = '✓ Saved!';
+                statusEl.textContent = 'Saved';
                 setTimeout(() => { statusEl.textContent = ''; }, 3000);
             }
+            const keyInput = document.getElementById('cfg-gemini-key');
+            if (keyInput) keyInput.value = '';
             refreshSetupStatus();
+            loadConfig();
+            if (geminiKey) testLLMKey();
         } else {
             const err = await res.json().catch(() => ({}));
             alert(`Save failed: ${err.detail}`);
@@ -148,5 +158,30 @@ async function clearCache() {
         }
     } catch (e) {
         addLog(`Failed to clear cache: ${e.message}`, 'error');
+    }
+}
+
+async function testLLMKey() {
+    const btn = document.getElementById('test-key-btn');
+    const box = document.getElementById('llm-test-result');
+    const key = document.getElementById('cfg-gemini-key')?.value.trim() || '';
+    if (btn) { btn.disabled = true; btn.textContent = 'Testing…'; }
+    box.hidden = false;
+    box.className = 'test-result';
+    box.textContent = 'Asking the AI for a one-word reply…';
+    try {
+        const res = await fetch('/api/llm/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key }),
+        });
+        const data = await res.json();
+        box.className = `test-result ${data.ok ? 'ok' : 'bad'}`;
+        box.textContent = data.message;
+    } catch (e) {
+        box.className = 'test-result bad';
+        box.textContent = `Test failed: ${e.message}`;
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Test key'; }
     }
 }

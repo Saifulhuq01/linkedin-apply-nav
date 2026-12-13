@@ -25,14 +25,21 @@ RESUME:
 JOB DESCRIPTION:
 {job_description}"""
 
-ANSWER_QUESTION_PROMPT = """You are filling out a job application form. Based on the candidate profile below, answer the application question concisely.
-Return ONLY the answer text, no explanation, no JSON.
+ANSWER_QUESTION_PROMPT = """You are helping a candidate fill in a job application form. Suggest the answer to the question below
+using ONLY facts from the candidate's profile and resume.
+- If OPTIONS are given, reply with exactly one option, copied word for word.
+- For "how many years" questions reply with a number only, based on the resume. If the skill isn't in the resume, reply 0.
+- If the answer is not in the profile/resume (e.g. visa status, willingness to relocate, salary), reply exactly: UNKNOWN
+- Reply with the answer only: no explanation, no quotes.
 
 QUESTION: {question}
-OPTIONS (if any): {options}
+OPTIONS: {options}
 
 CANDIDATE PROFILE:
-{profile_json}"""
+{profile_json}
+
+RESUME:
+{resume_text}"""
 
 MAP_FORM_FIELDS_PROMPT = """You are filling out a job application form. Map the form fields to the candidate's profile data.
 Return ONLY valid JSON mapping field labels to their values. Use empty string for unknown fields.
@@ -52,6 +59,7 @@ RESUME TEXT:
 REVIEW_RESUME_PROMPT = """You are an experienced recruiter and resume coach. The candidate wants to apply for this role:
 TARGET ROLE: {role}
 LOCATION: {location}
+TODAY'S DATE: {today} (dates up to today are in the past — never flag them as future dates)
 
 Review the resume below for that role. Be specific and practical.
 Rules:
@@ -73,6 +81,7 @@ RESUME:
 IMPROVE_RESUME_PROMPT = """Rewrite the candidate's resume so it is as strong as possible for the target role, applying the accepted suggestions.
 
 TARGET ROLE: {role}
+TODAY'S DATE: {today}
 
 STRICT TRUTH RULES (most important):
 - Use ONLY facts from the original resume and the candidate's extra notes. Do not invent employers, job titles, dates, degrees, certifications, tools, skills, numbers or results.
@@ -115,6 +124,11 @@ _HEURISTIC_KEYWORDS = [
     ("git", "Git"), ("sql", "SQL"), ("linux", "Linux"), ("agile", "Agile"),
     ("spark", "Apache Spark"), ("golang", "Go"), ("fastapi", "FastAPI"),
 ]
+
+
+def _today() -> str:
+    from datetime import date
+    return date.today().strftime("%B %d, %Y")
 
 
 class LLMAdapter:
@@ -184,42 +198,42 @@ class LLMAdapter:
 
     # ─── Answer Question ──────────────────────────────────────
 
-    async def answer_question(self, question: str, options: List[str], resume_structured: dict) -> str:
-        """Answer a form question. Check cache first, then LLM, then heuristic."""
-        # Check cache
-        if self._answer_cache:
+    async def answer_question(self, question: str, options: List[str], resume_structured: dict,
+                              use_cache: bool = True) -> str:
+        """Suggest an answer for an application question.
+
+        Returns "" when there's no AI or the profile doesn't contain the answer — the app then asks you.
+        AI answers are only suggestions; they are cached only after you confirm them (see server).
+        """
+        if use_cache and self._answer_cache:
             cached = self._answer_cache.get(question)
             if cached:
                 return cached
+        if not self.ai_available():
+            return ""
 
+        resume_text = ""
+        try:
+            from resume_manager import get_manager
+            resume_text = get_manager().get_plain_text()[:4000]
+        except Exception:
+            pass
         prompt = ANSWER_QUESTION_PROMPT.format(
             question=question,
-            options=", ".join(options) if options else "N/A",
-            profile_json=json.dumps(resume_structured, indent=2)[:2000],
+            options=", ".join(options) if options else "N/A (free text)",
+            profile_json=json.dumps(resume_structured, indent=2, ensure_ascii=False)[:2000],
+            resume_text=resume_text or "(not available)",
         )
-
-        answer = ""
         try:
-            if self._provider == "gemini" and self._get_gemini_key():
+            if self._provider == "gemini":
                 answer = await self._gemini_text(prompt)
-            elif self._provider == "ollama":
+            else:
                 answer = await self._ollama_call(prompt, json_mode=False)
         except Exception as e:
-            logger.warning("LLM answer_question failed: %s — using heuristic", e)
-
-        if not answer:
-            # Heuristic fallback
-            if options:
-                mid = len(options) // 2
-                answer = options[mid]
-            else:
-                answer = "Yes"
-
-        # Cache the answer
-        if self._answer_cache and answer:
-            self._answer_cache.set(question, answer)
-
-        return answer
+            logger.warning("AI answer suggestion failed: %s", e)
+            return ""
+        answer = (answer or "").strip().strip('"').strip()
+        return "" if not answer or answer.upper().startswith("UNKNOWN") else answer[:500]
 
     # Legacy method name
     async def answer_screening_question(
@@ -293,6 +307,47 @@ class LLMAdapter:
         mgr = ResumeManager()
         return mgr._heuristic_extract(resume_text)
 
+    # ─── Key check ────────────────────────────────────────────
+
+    async def test_connection(self, key_override: str = "") -> Dict[str, Any]:
+        """Make one tiny request to check the AI provider works. Never logs the key."""
+        if self._provider == "heuristic":
+            return {"ok": False, "message": "AI is turned off (Heuristic). Choose Gemini or Ollama first."}
+        if self._provider == "ollama":
+            import httpx
+            base = self._config.get("ollama_url") or self._config.get("ollama", {}).get("base_url", "http://localhost:11434")
+            model = self._config.get("ollama_model") or self._config.get("ollama", {}).get("model", "llama3.1")
+            try:
+                async with httpx.AsyncClient(timeout=5.0) as c:
+                    tags = (await c.get(f"{base}/api/tags")).json().get("models", [])
+                names = [t.get("name", "") for t in tags]
+                if not any(n.split(":")[0] == model.split(":")[0] for n in names):
+                    return {"ok": False, "message": f"Ollama is running but model '{model}' isn't downloaded. Run: ollama pull {model}"}
+                return {"ok": True, "message": f"Ollama works with {model}."}
+            except Exception:
+                return {"ok": False, "message": f"Can't reach Ollama at {base}. Is it installed and running?"}
+
+        key = key_override.strip() or self._get_gemini_key()
+        if not key:
+            return {"ok": False, "message": "No Gemini key yet. Paste one and click Test key."}
+        model = self._config.get("gemini", {}).get("model", "") or "gemini-2.5-flash"
+        try:
+            from google import genai
+            client = genai.Client(api_key=key)
+            resp = await client.aio.models.generate_content(model=model, contents="Reply with the single word OK.")
+            text = (resp.text or "").strip()
+            return {"ok": True, "message": f"Key works. {model} replied “{text[:20]}”."}
+        except Exception as e:
+            msg = str(e)
+            if "API_KEY_INVALID" in msg or "API key not valid" in msg or "PERMISSION_DENIED" in msg:
+                return {"ok": False, "message": "Google says this key is not valid. Copy it again from aistudio.google.com."}
+            if "RESOURCE_EXHAUSTED" in msg or "429" in msg:
+                return {"ok": True, "message": "The key is valid, but today's free limit is used up. It resets daily."}
+            if "NOT_FOUND" in msg or "404" in msg:
+                return {"ok": False, "message": f"The key works but model '{model}' isn't available to it."}
+            logger.warning("Gemini key test failed: %s", type(e).__name__)
+            return {"ok": False, "message": "Couldn't reach Google. Check your internet connection and try again."}
+
     # ─── Career Coach: resume review & rewrite ────────────────
 
     def ai_available(self) -> bool:
@@ -302,7 +357,7 @@ class LLMAdapter:
         """Review the resume for a target role. Falls back to basic checks without AI."""
         if self.ai_available():
             prompt = REVIEW_RESUME_PROMPT.format(
-                role=role, location=location or "any", resume_text=resume_text[:8000]
+                role=role, location=location or "any", resume_text=resume_text[:8000], today=_today()
             )
             try:
                 if self._provider == "gemini":
@@ -320,6 +375,7 @@ class LLMAdapter:
             raise RuntimeError("No AI provider is set up. Add a Gemini key in Settings, or edit the text yourself.")
         prompt = IMPROVE_RESUME_PROMPT.format(
             role=role,
+            today=_today(),
             suggestions="\n".join(f"- {s}" for s in suggestions) or "- (none selected; general improvement)",
             notes=notes.strip() or "(none)",
             resume_text=resume_text[:8000],
@@ -422,8 +478,26 @@ class LLMAdapter:
         model = self._config.get("gemini", {}).get("model", "") or "gemini-2.5-flash"
         client = genai.Client(api_key=self._get_gemini_key())
         config = types.GenerateContentConfig(response_mime_type="application/json") if json_mode else None
-        response = await client.aio.models.generate_content(model=model, contents=prompt, config=config)
-        return (response.text or "").strip()
+        for attempt in range(2):
+            try:
+                response = await client.aio.models.generate_content(model=model, contents=prompt, config=config)
+                return (response.text or "").strip()
+            except Exception as e:
+                # Free tier allows only a few requests per minute: wait once and retry.
+                if attempt == 0 and ("RESOURCE_EXHAUSTED" in str(e) or "429" in str(e)):
+                    import asyncio
+                    await asyncio.sleep(12)
+                    continue
+                raise
+        return ""
+
+    async def generate_json(self, prompt: str) -> Any:
+        """Run a prompt that must return JSON (object or list) on the configured provider."""
+        if self._provider == "gemini" and self._get_gemini_key():
+            return await self._gemini_json(prompt)
+        if self._provider == "ollama":
+            return await self._ollama_call(prompt, json_mode=True)
+        raise RuntimeError("No AI provider is set up.")
 
     async def _gemini_json(self, prompt: str) -> dict:
         """Call Gemini and parse JSON response."""

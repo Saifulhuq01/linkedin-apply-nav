@@ -50,7 +50,7 @@ class GreenhouseHandler(BaseATSHandler):
                         if not current:
                             await self._type_humanlike(locator.first, value)
                             filled += 1
-                            await self._emit(f"✓ {field_id} → {value}", "success")
+                            await self._emit(f"{field_id} → {value}", "success")
                     except Exception as e:
                         logger.debug("Greenhouse field %s fill error: %s", field_id, e)
 
@@ -70,7 +70,7 @@ class GreenhouseHandler(BaseATSHandler):
                 try:
                     await resume_input.first.set_input_files(str(resume_path))
                     filled += 1
-                    await self._emit("✓ Resume uploaded", "success")
+                    await self._emit("Resume uploaded.", "success")
                     await asyncio.sleep(2)
                 except Exception as e:
                     logger.debug("Resume upload failed: %s", e)

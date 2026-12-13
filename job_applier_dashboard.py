@@ -5,10 +5,12 @@ Central FastAPI server with all HTTP + WebSocket endpoints.
 
 import sys
 import os
+import hashlib
 import json
 import logging
 import asyncio
 import random
+import re
 import shutil
 import time
 from datetime import datetime
@@ -115,6 +117,7 @@ ATS_ROUTER = ATSRouter()
 active_connections: List[WebSocket] = []
 current_apply_task: Optional[asyncio.Task] = None
 login_task: Optional[asyncio.Task] = None
+search_task: Optional[asyncio.Task] = None
 
 apply_status = "idle"
 active_jobs: List[dict] = []
@@ -168,8 +171,10 @@ class SkipJobRequest(BaseModel):
     job_id: str
 
 class SubmitAnswerRequest(BaseModel):
-    question_hash: str
     answer: str
+    question_hash: str = ""
+    question: str = ""
+    field_type: str = "text"
 
 class ConfigUpdateRequest(BaseModel):
     user: Optional[Dict[str, Any]] = None
@@ -359,8 +364,16 @@ async def get_shared_session(log_fn=None):
                 args=BROWSER_ARGS,
             )
 
+            # Searching only needs text: skip images, video and fonts so pages load much faster.
+            async def _skip_heavy(route):
+                if route.request.resource_type in ("image", "media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            await _shared_context.route("**/*", _skip_heavy)
+
             _shared_page = _shared_context.pages[0] if _shared_context.pages else await _shared_context.new_page()
-            await log("✓ Browser opened!")
+            await log("Browser opened.")
 
             # Validate session
             try:
@@ -378,7 +391,7 @@ async def get_shared_session(log_fn=None):
             _session_valid = True
             db.record_success()
             _circuit_fail_count = 0
-            await log("✓ LinkedIn session active!", "success")
+            await log("LinkedIn session active.", "success")
             return _shared_context, _shared_page
 
         except Exception as e:
@@ -418,7 +431,11 @@ async def close_shared_session():
 async def get_index():
     index_path = TEMPLATES_DIR / "index.html"
     if index_path.exists():
-        return HTMLResponse(content=index_path.read_text(encoding="utf-8"))
+        # Version tag on CSS/JS so the browser always loads the latest files after an update.
+        version = int(max(f.stat().st_mtime for f in TEMPLATES_DIR.rglob("*") if f.is_file()))
+        html = re.sub(r'(/templates/(?:css|js)/[\w.-]+\.(?:css|js))"', rf'\1?v={version}"',
+                      index_path.read_text(encoding="utf-8"))
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
     return HTMLResponse("<h1>index.html not found in templates/</h1>", status_code=404)
 
 
@@ -439,7 +456,7 @@ async def get_health():
 
 @app.post("/api/search")
 async def search_jobs(request: SearchRequest):
-    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in"]:
+    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in", "finding_people"]:
         raise HTTPException(400, "Apply task in progress. Cancel it first.")
     if apply_status == "searching":
         raise HTTPException(400, "Search already in progress.")
@@ -451,9 +468,18 @@ async def search_jobs(request: SearchRequest):
     if request.gemini_key:
         LLM.override_api_key(request.gemini_key)
 
+    global search_task
     task_id = f"search_{int(time.time())}"
-    asyncio.create_task(run_search_background(request))
+    search_task = asyncio.create_task(run_search_background(request))
     return {"task_id": task_id, "status": "started"}
+
+
+@app.post("/api/search/stop")
+async def stop_search():
+    if search_task and not search_task.done():
+        search_task.cancel()
+        return {"status": "stopping"}
+    return {"status": "idle"}
 
 
 # ─── Apply Endpoints ──────────────────────────────────────────
@@ -462,8 +488,10 @@ async def search_jobs(request: SearchRequest):
 async def apply_job(request: ApplyRequest):
     global current_apply_task
 
-    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in"]:
-        raise HTTPException(400, "Apply task already in progress.")
+    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in", "finding_people"]:
+        raise HTTPException(400, "Another application is already open. Finish or cancel it first.")
+    if apply_status == "searching":
+        raise HTTPException(409, "A job search is still running. Wait for it to finish or click Stop search, then apply.")
 
     is_open, _ = db.get_circuit_state()
     if is_open:
@@ -489,8 +517,10 @@ async def apply_job(request: ApplyRequest):
 async def submit_answer(request: SubmitAnswerRequest):
     """Store answer in cache, resume HITL handler."""
     global user_answer
-    ANSWER_CACHE.set(request.question_hash or "unknown", request.answer)
-    user_answer = request.answer
+    answer = request.answer.strip()
+    if request.question and answer and not answer.startswith("__") and request.field_type != "confirm":
+        ANSWER_CACHE.set(request.question, answer, request.field_type or "text")
+    user_answer = answer
     question_event.set()
     return {"status": "accepted"}
 
@@ -691,7 +721,7 @@ async def delete_search_profile(name: str):
 @app.post("/api/search-profiles/{name}/run")
 async def run_search_profile(name: str, gemini_key: Optional[str] = None):
     global CONFIG, LLM
-    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in"]:
+    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in", "finding_people"]:
         raise HTTPException(400, "Apply task in progress.")
     if apply_status == "searching":
         raise HTTPException(400, "Search already in progress.")
@@ -712,7 +742,8 @@ async def run_search_profile(name: str, gemini_key: Optional[str] = None):
         easy_apply=profile.get("easy_apply", True),
         gemini_key=gemini_key,
     )
-    asyncio.create_task(run_search_background(req))
+    global search_task
+    search_task = asyncio.create_task(run_search_background(req))
     return {"status": "searching"}
 
 
@@ -857,6 +888,60 @@ async def get_resume_file(filename: str):
     return FileResponse(str(path), media_type="application/pdf")
 
 
+# ─── Outreach: people to contact + message drafts ────────────
+
+@app.get("/api/outreach/{job_id}")
+async def get_outreach(job_id: str):
+    import outreach
+    saved = outreach.get_saved(job_id)
+    if not saved:
+        raise HTTPException(404, "No people found for this job yet.")
+    return saved
+
+
+@app.post("/api/outreach/{job_id}")
+async def start_outreach(job_id: str):
+    if apply_status != "idle":
+        raise HTTPException(409, "Wait until the current search/application finishes, then try again.")
+    job = next((j for j in active_jobs if j.get("job_id") == job_id), None) or db.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "I don't know this job yet. Search for it first.")
+    if not _session_valid and not has_profile(SOURCE_PROFILE_DIR):
+        raise HTTPException(400, "Sign in to LinkedIn first (Connect LinkedIn).")
+    job = {"job_id": job_id, "title": job.get("title", ""), "company": job.get("company", ""),
+           "description": job.get("description") or job.get("raw_jd") or "",
+           "city": (_coach_cfg().get("location") or load_config().get("user", {}).get("city", "") or job.get("location", ""))}
+    asyncio.create_task(_run_outreach(job))
+    return {"status": "started"}
+
+
+async def _run_outreach(job: dict):
+    import outreach
+    await broadcast_status("finding_people")
+    try:
+        _, page = await get_shared_session(broadcast_log)
+        cfg = load_config()
+        user = {**cfg.get("user", {}), **cfg.get("candidate", {})}
+        result = await outreach.build_outreach(page, LLM, job, user, RESUME_MANAGER.get_plain_text(), broadcast_log)
+        await broadcast_event("outreach_ready", result)
+    except Exception as e:
+        logger.exception("Outreach failed")
+        await broadcast_log(f"Couldn't find people: {e}", "error")
+        await broadcast_event("outreach_failed", {"job_id": job["job_id"], "message": str(e)})
+    finally:
+        await broadcast_status("idle")
+
+
+class LLMTestRequest(BaseModel):
+    key: str = ""
+
+
+@app.post("/api/llm/test")
+async def test_llm(request: LLMTestRequest):
+    """Check the AI key/provider with one tiny request (the key you typed, or the saved one)."""
+    return await LLM.test_connection(request.key)
+
+
 @app.get("/api/setup-status")
 async def get_setup_status():
     """First-run checklist shown on the dashboard."""
@@ -902,8 +987,10 @@ async def clear_cache():
 async def apply_external(request: ApplyExternalRequest):
     global current_apply_task
 
-    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in"]:
-        raise HTTPException(400, "Apply task already in progress.")
+    if apply_status in ["applying", "paused_for_question", "paused_for_review", "logging_in", "finding_people"]:
+        raise HTTPException(400, "Another application is already open. Finish or cancel it first.")
+    if apply_status == "searching":
+        raise HTTPException(409, "A job search is still running. Wait for it to finish or click Stop search, then apply.")
 
     if db.check_duplicate(request.job_id):
         raise HTTPException(409, "Already applied to this job.")
@@ -922,6 +1009,23 @@ async def apply_external(request: ApplyExternalRequest):
 
 
 # ─── HITL Question Helper ─────────────────────────────────────
+
+async def ask_user_question(question: str, suggested: str = "", options: Optional[List[str]] = None,
+                            field_type: str = "text") -> str:
+    """Show a question in the dashboard and wait for your answer."""
+    global user_answer
+    user_answer = ""
+    question_event.clear()
+    await broadcast_event("paused_for_question", {
+        "question": question, "suggested": suggested, "options": options or [], "field_type": field_type,
+    })
+    await broadcast_status("paused_for_question")
+    await question_event.wait()
+    answer = user_answer
+    if answer not in ("__CANCEL__",):
+        await broadcast_status("applying")
+    return answer
+
 
 async def solve_screening_question(field: dict, suggested: str = "") -> str:
     """Broadcast question to UI, wait for user answer."""
@@ -1020,65 +1124,77 @@ async def run_search_background(request: SearchRequest):
         await broadcast_json({"type": "search_results", "jobs": []})
 
         resume_text = RESUME_MANAGER.get_plain_text()
+        resume_version = hashlib.sha1(resume_text.encode("utf-8")).hexdigest()[:12] if resume_text else ""
         max_jobs = min(len(job_ids), CONFIG.get("search", {}).get("max_jobs_per_search", 50))
+        score_slots = asyncio.Semaphore(2)   # score up to 2 jobs at once while reading the next one
+        score_tasks = []
         scored = 0
+        reused = 0
+
+        async def score_later(job_data, job_id, existing):
+            nonlocal scored
+            async with score_slots:
+                await _score_and_broadcast(job_data, resume_text, job_id, resume_version, existing)
+                scored += 1
 
         for job_id in job_ids[:max_jobs]:
             try:
-                # Skip already applied
                 existing = db.get_job(job_id)
                 if existing and existing["status"] in ("applied", "skipped", "applying"):
                     continue
 
-                # Navigate to job page
-                job_url = f"https://www.linkedin.com/jobs/view/{job_id}/"
-                await page.goto(job_url, wait_until="domcontentloaded", timeout=20000)
-                await asyncio.sleep(random.uniform(2.0, 4.0))
+                cached = (existing and existing.get("raw_jd") and existing.get("title")
+                          and not existing["title"].startswith("Job "))
+                if cached:
+                    # Seen before: reuse what we read last time — no need to open LinkedIn again.
+                    job_data = {
+                        "job_id": job_id, "title": existing["title"], "company": existing["company"],
+                        "location": existing["location"], "description": existing["raw_jd"],
+                        "ats_type": existing.get("ats_type") or "easy_apply",
+                        "apply_url": existing.get("apply_url") or None, "analysis": None,
+                        "company_url": "",
+                    }
+                    reused += 1
+                else:
+                    await page.goto(f"https://www.linkedin.com/jobs/view/{job_id}/",
+                                    wait_until="domcontentloaded", timeout=20000)
+                    await asyncio.sleep(random.uniform(0.4, 0.9))
+                    job_data = await _extract_job_from_page(page, job_id, request.location)
+                    apply_info = await _detect_apply_type(page)
+                    ats_type, apply_url = "easy_apply", None
+                    if apply_info["type"] == "external_apply":
+                        apply_url = clean_apply_url(apply_info.get("href", ""))
+                        ats_type = detect_ats_type(apply_url)
+                    elif apply_info["type"] == "unknown":
+                        ats_type = "unknown"
+                    job_data["ats_type"] = ats_type
+                    job_data["apply_url"] = apply_url
+                    db.upsert_job({
+                        "job_id": job_id, "title": job_data["title"], "company": job_data["company"],
+                        "location": job_data["location"], "apply_url": apply_url or "",
+                        "ats_type": ats_type, "status": "discovered", "raw_jd": job_data["description"],
+                    })
 
-                # Extract job data
-                job_data = await _extract_job_from_page(page, job_id, request.location)
-
-                # Detect apply type
-                apply_info = await _detect_apply_type(page)
-                ats_type = "easy_apply"
-                apply_url = None
-                if apply_info["type"] == "external_apply":
-                    raw_url = apply_info.get("href", "")
-                    apply_url = clean_apply_url(raw_url)
-                    ats_type = detect_ats_type(apply_url)
-                elif apply_info["type"] == "unknown":
-                    ats_type = "unknown"
-
-                job_data["ats_type"] = ats_type
-                job_data["apply_url"] = apply_url
                 job_data["already_applied"] = bool(existing and existing["status"] in ("applied", "review"))
-
-                # Upsert to DB
-                db.upsert_job({
-                    "job_id": job_id,
-                    "title": job_data["title"],
-                    "company": job_data["company"],
-                    "location": job_data["location"],
-                    "apply_url": apply_url or "",
-                    "ats_type": ats_type,
-                    "status": "discovered",
-                    "raw_jd": job_data["description"],
-                })
-
                 active_jobs.append(job_data)
                 await broadcast_json({"type": "search_results", "jobs": active_jobs})
+                score_tasks.append(asyncio.create_task(score_later(job_data, job_id, existing)))
 
-                # Score vs resume
-                await _score_and_broadcast(job_data, resume_text, job_id)
-                scored += 1
-
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                await broadcast_log(f"Error on job {job_id}: {e}", "warning")
+                await broadcast_log(f"Couldn't read job {job_id}: {e}", "warning")
                 logger.exception("Search job error: %s", job_id)
 
+        if score_tasks:
+            await asyncio.gather(*score_tasks, return_exceptions=True)
+        if reused:
+            await broadcast_log(f"{reused} job(s) were already known — reused without opening LinkedIn again.", "info")
         db.log_search(request.keywords, request.location, "", len(job_ids), scored)
-        await broadcast_log(f"✓ Search complete. {len(active_jobs)} jobs loaded, {scored} scored.", "success")
+        await broadcast_log(f"Search complete: {len(active_jobs)} jobs, {scored} scored.", "success")
 
+    except asyncio.CancelledError:
+        await broadcast_log("Search stopped. Jobs found so far are kept.", "warning")
     except Exception as e:
         await broadcast_log(f"Search failed: {e}", "error")
         logger.exception("Search task error")
@@ -1137,7 +1253,11 @@ async def _save_search_debug(page) -> None:
 async def _extract_job_from_page(page, job_id: str, fallback_location: str) -> dict:
     """Extract job details from the LinkedIn job view page (tries several layouts, never waits long)."""
     try:
-        await page.wait_for_selector("h1", timeout=8000)
+        # Ready as soon as the title ("Job | Company | LinkedIn") or the description has loaded.
+        await page.wait_for_function(
+            """() => document.title.split(' | ').length >= 3
+                || document.querySelector('.jobs-description__content, #job-details, [data-testid="expandable-text-box"]')""",
+            timeout=6000, polling=200)
     except Exception:
         pass
     data = await page.evaluate(r"""() => {
@@ -1216,22 +1336,35 @@ async def _detect_apply_type(page) -> dict:
     }""")
 
 
-async def _score_and_broadcast(job_data: dict, resume_text: str, job_id: str):
-    """Score job vs resume and broadcast the result."""
+async def _score_and_broadcast(job_data: dict, resume_text: str, job_id: str,
+                               resume_version: str = "", existing: Optional[dict] = None):
+    """Score job vs resume (reusing the last score if the resume hasn't changed) and broadcast it."""
     try:
-        result = await LLM.score_job(resume_text, job_data.get("description", ""))
+        if (existing and resume_version and existing.get("resume_version") == resume_version
+                and existing.get("score") is not None and existing.get("status") == "scored"):
+            result = {
+                "score": int(existing.get("score") or 0),
+                "matched_skills": existing.get("matched_skills") or [],
+                "skill_gaps": existing.get("skill_gaps") or [],
+                "outreach_note": existing.get("outreach_note") or "",
+                "rationale": "",
+            }
+        else:
+            result = await LLM.score_job(resume_text, job_data.get("description", ""))
+            keep_status = existing.get("status") if existing and existing.get("status") not in (None, "discovered", "scored") else "scored"
+            db.update_job_status(
+                job_id, keep_status,
+                score=result.get("score", 0),
+                matched_skills=result.get("matched_skills", []),
+                skill_gaps=result.get("skill_gaps", []),
+                outreach_note=result.get("outreach_note", ""),
+                resume_version=resume_version,
+            )
         job_data["analysis"] = result
-        db.update_job_status(
-            job_id, "scored",
-            score=result.get("score", 0),
-            matched_skills=result.get("matched_skills", []),
-            skill_gaps=result.get("skill_gaps", []),
-            outreach_note=result.get("outreach_note", ""),
-        )
         await broadcast_json({"type": "score_result", "job_id": job_id, "analysis": result})
         await broadcast_event("job_scored", {"job_id": job_id, **job_data, "analysis": result})
     except Exception as e:
-        await broadcast_log(f"Score error for {job_id}: {e}", "warning")
+        await broadcast_log(f"Couldn't score job {job_id}: {e}", "warning")
 
 
 # ─── Apply Background Task ────────────────────────────────────
@@ -1289,7 +1422,7 @@ async def run_apply_background(request: ApplyRequest):
             args=BROWSER_ARGS,
         )
         page = context.pages[0] if context.pages else await context.new_page()
-        await broadcast_log("✓ Browser opened!", "success")
+        await broadcast_log("Browser opened.", "success")
 
         # Validate session
         await page.goto("https://www.linkedin.com/feed/", wait_until="domcontentloaded", timeout=20000)
@@ -1340,55 +1473,57 @@ async def run_apply_background(request: ApplyRequest):
             jinfo = {**job_info, "user_data": user_data, "apply_url": ext_url}
             result = await handler.fill_form(page, jinfo)
         else:
-            # Easy Apply
             from ats_handlers.easy_apply import EasyApplyHandler
             handler = EasyApplyHandler(
                 ws_broadcaster=broadcast_log,
                 llm_adapter=LLM,
                 answer_cache=ANSWER_CACHE,
                 resume_manager=RESUME_MANAGER,
+                ask_user=ask_user_question,
             )
-            handler._question_event = question_event
-            handler._submit_event = submit_event
-
             jinfo = {**job_info, "user_data": user_data}
             result = await handler.fill_form(page, jinfo)
 
-        # Handle result
         from ats_handlers.base import ApplyStatus
-        if result.status == ApplyStatus.PENDING_REVIEW:
+        if result.status in (ApplyStatus.PENDING_REVIEW, ApplyStatus.HITL_REQUIRED):
+            # Only the Easy Apply handler can press Submit itself. Company sites (Workday etc.) are always
+            # finished by you, and only count as applied when you say you submitted.
+            manual = result.status == ApplyStatus.HITL_REQUIRED or not hasattr(handler, "submit")
             db.update_job_status(request.job_id, "review")
+            await broadcast_event("hitl_active" if manual else "paused_for_review",
+                                  {"job_id": request.job_id, "message": result.message})
             await broadcast_status("paused_for_review")
-            await broadcast_event("paused_for_review", {"job_id": request.job_id, "message": result.message})
-            await broadcast_log("✋ Application ready for review. Confirm in dashboard.", "warning")
+            if manual:
+                await broadcast_log("Finish the form in the browser window, submit it there, then click "
+                                    "\"I submitted it\" in the dashboard (or Cancel).", "warning")
+            else:
+                await broadcast_log("Ready. Check the form in the browser, then click Confirm & Submit.", "warning")
 
-            # Wait for confirm-submit or cancel
             submit_event.clear()
             await submit_event.wait()
 
-            if user_answer == "__SUBMIT__":
-                # Click the submit button
-                try:
-                    submit_btn = page.get_by_role("button", name="Submit application", exact=False)
-                    if await submit_btn.count() > 0:
-                        await page.mouse.move(random.randint(100, 500), random.randint(100, 400))
-                        await asyncio.sleep(random.uniform(1.5, 3.0))
-                        await submit_btn.first.click()
-                        await asyncio.sleep(4.0)
-                        await broadcast_log("✅ Application submitted successfully!", "success")
-                    else:
-                        await broadcast_log("Submit button not found — please submit manually.", "warning")
-                except Exception as se:
-                    await broadcast_log(f"Submit click failed: {se}. Please submit manually.", "warning")
-
-                db.update_job_status(request.job_id, "applied", applied_at=datetime.utcnow().isoformat())
-                db.record_success()
-                await broadcast_event("apply_complete", {"job_id": request.job_id, "status": "applied"})
-                await broadcast_status("idle")
-            else:
-                await broadcast_log("Application cancelled by user.", "info")
+            if user_answer != "__SUBMIT__":
+                await broadcast_log("Application cancelled — nothing was submitted.", "info")
                 db.update_job_status(request.job_id, "skipped")
-                await broadcast_status("idle")
+            else:
+                submitted = True
+                if not manual and hasattr(handler, "submit"):
+                    try:
+                        submitted = await handler.submit()
+                    except Exception as se:
+                        logger.warning("Submit click failed: %s", se)
+                        submitted = False
+                if submitted:
+                    db.update_job_status(request.job_id, "applied", applied_at=datetime.utcnow().isoformat())
+                    db.record_success()
+                    await broadcast_log("Application submitted.", "success")
+                    await broadcast_event("apply_complete", {"job_id": request.job_id, "status": "applied"})
+                else:
+                    db.update_job_status(request.job_id, "review")
+                    await broadcast_log("I couldn't click Submit. Please submit in the browser window — "
+                                        "it stays open for 2 minutes.", "warning")
+                    await asyncio.sleep(120)
+            await broadcast_status("idle")
 
         elif result.status == ApplyStatus.SUCCESS:
             db.update_job_status(request.job_id, "applied", applied_at=datetime.utcnow().isoformat())
@@ -1396,19 +1531,8 @@ async def run_apply_background(request: ApplyRequest):
             await broadcast_event("apply_complete", {"job_id": request.job_id, "status": "applied"})
             await broadcast_status("idle")
 
-        elif result.status == ApplyStatus.HITL_REQUIRED:
-            db.update_job_status(request.job_id, "review")
-            await broadcast_event("hitl_active", {
-                "job_id": request.job_id,
-                "message": result.message,
-                "fields_filled": result.fields_filled,
-                "fields_total": result.fields_total,
-            })
-            await broadcast_status("paused_for_review")
-
-        else:  # FAILED
+        else:  # FAILED — a form problem, not a session problem, so don't trip the circuit breaker
             db.update_job_status(request.job_id, "failed")
-            db.record_failure()
             await broadcast_event("apply_failed", {"job_id": request.job_id, "message": result.message})
             await broadcast_status("idle")
 
@@ -1422,13 +1546,6 @@ async def run_apply_background(request: ApplyRequest):
         db.record_failure()
         await broadcast_event("apply_failed", {"job_id": request.job_id, "message": str(e)})
     finally:
-        if handler and context:
-            try:
-                p = context.pages[0] if context.pages else None
-                if p:
-                    await handler.cleanup(p)
-            except Exception:
-                pass
         if context:
             try: await context.close()
             except Exception: pass
@@ -1493,7 +1610,8 @@ async def run_external_apply_background(request: ApplyExternalRequest):
         from ats_handlers.base import ApplyStatus
         if result.status in (ApplyStatus.PENDING_REVIEW, ApplyStatus.HITL_REQUIRED):
             db.update_job_status(request.job_id, "review")
-            await broadcast_event("paused_for_review", {"job_id": request.job_id})
+            await broadcast_event("hitl_active", {"job_id": request.job_id,
+                                                  "message": "Finish and submit on the company site, then click \"I submitted it\"."})
             await broadcast_status("paused_for_review")
             submit_event.clear()
             await submit_event.wait()
@@ -1502,7 +1620,7 @@ async def run_external_apply_background(request: ApplyExternalRequest):
                 db.update_job_status(request.job_id, "applied", applied_at=datetime.utcnow().isoformat())
                 db.record_success()
                 await broadcast_event("apply_complete", {"job_id": request.job_id})
-                await broadcast_log("✅ Manual submission confirmed.", "success")
+                await broadcast_log("Manual submission confirmed.", "success")
             else:
                 db.update_job_status(request.job_id, "skipped")
         elif result.status == ApplyStatus.SUCCESS:

@@ -28,6 +28,7 @@ function initCoach() {
         } else if (msg.type === 'status' && msg.status === 'idle') {
             coach.searching = false;
             coachSetBtn('coach-find-btn', false, 'Search again');
+            document.getElementById('coach-stop-btn').hidden = true;
             coachRenderJobs(true);
         }
     });
@@ -221,7 +222,7 @@ async function coachSaveVersion() {
     status.textContent = '';
     try {
         const data = await coachPost('/api/coach/save-version', { text });
-        status.innerHTML = `✓ Saved and now active. <a href="/api/resume/file/${encodeURIComponent(data.resume.filename)}" target="_blank">Open the PDF</a>`;
+        status.innerHTML = `Saved and now active. <a href="/api/resume/file/${encodeURIComponent(data.resume.filename)}" target="_blank">Open the PDF</a>`;
         await coachRefresh();
         if (typeof refreshSetupStatus === 'function') refreshSetupStatus();
         if (typeof loadResumeList === 'function') loadResumeList();
@@ -245,18 +246,20 @@ async function coachFindJobs() {
     coach.jobs = {};
     coach.searching = true;
     coachSetBtn('coach-find-btn', true, 'Searching LinkedIn…');
+    document.getElementById('coach-stop-btn').hidden = false;
     document.getElementById('coach-jobs').innerHTML = '<p class="coach-hint">Opening LinkedIn and reading job posts. Each job is scored against your resume as it arrives…</p>';
     try {
         await coachPost('/api/search', {
             keywords: s.role,
             location: s.location || '',
-            max_pages: 2,
+            max_pages: 1,
             easy_apply: document.getElementById('coach-easy-only').checked,
             date_posted: document.getElementById('coach-date').value,
         });
     } catch (e) {
         coach.searching = false;
         coachSetBtn('coach-find-btn', false, 'Find matching jobs');
+        document.getElementById('coach-stop-btn').hidden = true;
         document.getElementById('coach-jobs').innerHTML = `<p class="coach-error">${esc(e.message)}</p>`;
     }
 }
@@ -274,19 +277,25 @@ function coachRenderJobs(finished = false) {
         const cls = a.score >= 75 ? 'score-high' : a.score >= 50 ? 'score-mid' : 'score-low';
         const done = j.already_applied || coach.applied.has(j.job_id);
         const pick = i < 3 && a.score >= 60 ? '<span class="ats-badge easy-apply">Top pick</span>' : '';
+        const easy = (j.ats_type || 'easy_apply') === 'easy_apply';
+        const where = `<span class="pill">${esc(siteLabel(j.ats_type))}</span>`;
+        const applyLabel = done ? 'Applied' : (easy ? 'Apply' : 'Apply on site');
         const why = (a.matched_skills || []).slice(0, 6).map(t => `<span class="skill-tag match">${esc(t)}</span>`).join('');
         const gaps = (a.skill_gaps || []).slice(0, 4).map(t => `<span class="skill-tag gap">${esc(t)}</span>`).join('');
         return `
             <div class="coach-job">
                 <div class="score-badge ${cls}">${a.score}</div>
                 <div class="coach-job-body">
-                    <div class="coach-job-title">${esc(j.title)} ${pick}</div>
+                    <div class="coach-job-title">${esc(j.title)} ${pick} ${where}</div>
                     <div class="coach-hint">${esc(j.company)} · ${esc(j.location)} ·
                         <a href="https://www.linkedin.com/jobs/view/${esc(j.job_id)}/" target="_blank">View on LinkedIn</a></div>
                     ${a.rationale ? `<div class="coach-why">${esc(a.rationale)}</div>` : ''}
                     <div class="skills-grid">${why}${gaps}</div>
                 </div>
-                <button class="btn btn-success" ${done ? 'disabled' : ''} onclick="startEasyApply('${esc(j.job_id)}')">${done ? 'Applied' : 'Apply'}</button>
+                <div class="coach-job-btns">
+                    <button class="btn btn-success" ${done ? 'disabled' : ''} onclick="coachApply('${esc(j.job_id)}')">${applyLabel}</button>
+                    <button class="btn btn-secondary" onclick="findPeople('${esc(j.job_id)}')">People</button>
+                </div>
             </div>`;
     }).join('');
 
@@ -295,4 +304,23 @@ function coachRenderJobs(finished = false) {
         : (finished && !all.length ? '<p class="coach-hint">No jobs found. Try a broader role name, another location, or "Any time".</p>' : '');
     box.innerHTML = status + (cards || '');
     coachUpdateProgress();
+}
+
+function coachApply(jobId) {
+    if (coach.searching) {
+        alert('A search is still running. Wait for it to finish (or click Stop search), then apply.');
+        return;
+    }
+    const j = coach.jobs[jobId] || {};
+    if ((j.ats_type || 'easy_apply') !== 'easy_apply' && j.apply_url) {
+        // Company-site jobs (Workday, Greenhouse…) — the app opens and pre-fills what it can.
+        if (!confirm(`This job is on the company's own site (${siteLabel(j.ats_type)}). The app opens it and pre-fills what it can; you finish and submit there. Continue?`)) return;
+    }
+    startEasyApply(jobId);
+}
+
+function siteLabel(ats) {
+    const names = { easy_apply: 'Easy Apply', workday: 'Workday', greenhouse: 'Greenhouse', lever: 'Lever',
+                    icims: 'iCIMS', taleo: 'Taleo', smartrecruiters: 'SmartRecruiters', ashby: 'Ashby' };
+    return names[ats || 'easy_apply'] || 'Company site';
 }

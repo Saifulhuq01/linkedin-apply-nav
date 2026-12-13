@@ -7,6 +7,8 @@
 let _activeJobId = null;
 let _questionHash = null;
 let _selectedOption = null;
+let _questionText = '';
+let _questionType = 'text';
 
 function initApply() {
     // Route WS events to apply handlers
@@ -45,6 +47,7 @@ async function startEasyApply(jobId) {
     document.getElementById('confirm-submit-btn').disabled = true;
     document.getElementById('question-overlay').classList.remove('visible');
     document.getElementById('review-prompt').classList.remove('visible');
+    setSubmitButton(false);
 
     const apiKey = document.getElementById('gemini-key')?.value || '';
 
@@ -79,7 +82,7 @@ function onApplyStarted(data) {
 
 function onApplyComplete(data) {
     addLog('[SUCCESS] Application submitted!', 'success');
-    setConsoleBadge('Done ✓', 'badge-success');
+    setConsoleBadge('Done', 'badge-success');
     document.getElementById('confirm-submit-btn').disabled = true;
     document.getElementById('review-prompt').classList.remove('visible');
     document.getElementById('question-overlay').classList.remove('visible');
@@ -103,10 +106,10 @@ function onStatusChange(status) {
             setConsoleBadge('Applying', 'badge-accent');
             break;
         case 'paused_for_question':
-            setConsoleBadge('⏸ Awaiting Answer', 'badge-warning');
+            setConsoleBadge('Needs your answer', 'badge-warning');
             break;
         case 'paused_for_review':
-            setConsoleBadge('⏸ Awaiting Review', 'badge-warning');
+            setConsoleBadge('Ready to submit', 'badge-warning');
             document.getElementById('confirm-submit-btn').disabled = false;
             document.getElementById('review-prompt').classList.add('visible');
             break;
@@ -119,6 +122,8 @@ function onStatusChange(status) {
 function onQuestion(data) {
     if (!data) return;
     _questionHash = data.question_hash || null;
+    _questionText = data.question || data.text || '';
+    _questionType = data.field_type || 'text';
     _selectedOption = null;
 
     const overlay = document.getElementById('question-overlay');
@@ -163,26 +168,35 @@ function onQuestion(data) {
 
     overlay.classList.add('visible');
     document.getElementById('review-prompt').classList.remove('visible');
-    setConsoleBadge('⏸ Awaiting Answer', 'badge-warning');
+    setConsoleBadge('Needs your answer', 'badge-warning');
     addLog(`[QUESTION] ${data.question || data.text}`, 'system');
 }
 
+function setSubmitButton(manual) {
+    const btn = document.getElementById('confirm-submit-btn');
+    const label = manual ? 'I submitted it in the browser' : 'Confirm & Submit Application';
+    btn.childNodes.forEach(n => { if (n.nodeType === 3 && n.textContent.trim()) n.textContent = ' ' + label + ' '; });
+    document.querySelector('#review-prompt p').innerHTML = manual
+        ? 'Finish the form in the browser window and submit it there, then click <strong>I submitted it</strong>. Click Close / Cancel if you didn\'t submit.'
+        : 'The form has been filled. Check it in the browser window, then click <strong>Confirm &amp; Submit</strong>.';
+}
+
 function onReadyForReview(data) {
+    setSubmitButton(false);
     document.getElementById('question-overlay').classList.remove('visible');
     document.getElementById('review-prompt').classList.add('visible');
     document.getElementById('confirm-submit-btn').disabled = false;
-    setConsoleBadge('⏸ Awaiting Review', 'badge-warning');
+    setConsoleBadge('Ready to submit', 'badge-warning');
     addLog('[HITL] Application ready for review. Please confirm submission.', 'warning');
 }
 
 function onHITLActive(data) {
+    setSubmitButton(true);
     document.getElementById('question-overlay').classList.remove('visible');
     document.getElementById('review-prompt').classList.add('visible');
     document.getElementById('confirm-submit-btn').disabled = false;
-    const filled = data?.fields_filled ?? 0;
-    const total = data?.fields_total ?? 0;
-    addLog(`[HITL] Browser opened. Pre-filled ${filled}/${total} fields. Please complete manually.`, 'warning');
-    setConsoleBadge('⏸ Manual Required', 'badge-warning');
+    addLog(data?.message || 'Your turn: finish the form in the browser window.', 'warning');
+    setConsoleBadge('Finish in browser', 'badge-warning');
 }
 
 async function submitAnswer() {
@@ -202,7 +216,7 @@ async function submitAnswer() {
         await fetch('/api/submit-answer', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ question_hash: _questionHash || 'unknown', answer }),
+            body: JSON.stringify({ question_hash: _questionHash || '', question: _questionText, field_type: _questionType, answer }),
         });
     } catch (e) {
         addLog(`[ERROR] Failed to submit answer: ${e.message}`, 'error');
@@ -218,10 +232,10 @@ async function skipQuestion() {
         await fetch('/api/submit-answer', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ question_hash: _questionHash || 'unknown', answer: 'Yes' }),
+            body: JSON.stringify({ question: _questionText, field_type: 'skip', answer: '__SKIP__' }),
         });
     } catch (e) {}
-    addLog('[SKIP] Question skipped — default answer used.', 'warning');
+    addLog('Skipped — fill this one yourself in the browser window.', 'warning');
     _questionHash = null;
 }
 
