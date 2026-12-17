@@ -163,6 +163,15 @@ class ApplyExternalRequest(BaseModel):
     apply_url: str
     gemini_key: Optional[str] = None
 
+class ImportJobRequest(BaseModel):
+    """A job someone found outside Apply-Nav's search (e.g. Sky got a link)."""
+    job_id: str
+    title: str = ""
+    company: str = ""
+    location: str = ""
+    description: str = ""
+    apply_url: str = ""
+
 class AnswerRequest(BaseModel):
     answer: str
     question_hash: Optional[str] = None
@@ -480,6 +489,30 @@ async def stop_search():
         search_task.cancel()
         return {"status": "stopping"}
     return {"status": "idle"}
+
+
+@app.post("/api/jobs/import")
+async def import_job(request: ImportJobRequest):
+    """Add one job by its details, so Apply and People work for it like for a searched job."""
+    if not re.fullmatch(r"\d{6,}", request.job_id):
+        raise HTTPException(400, "job_id must be a LinkedIn job number")
+    apply_url = clean_apply_url(request.apply_url) if request.apply_url else None
+    ats_type = detect_ats_type(apply_url) if apply_url else "easy_apply"
+    existing = db.get_job(request.job_id)
+    job_data = {
+        "job_id": request.job_id, "title": request.title[:200], "company": request.company[:200],
+        "location": request.location[:200], "description": request.description[:20000],
+        "ats_type": ats_type, "apply_url": apply_url, "analysis": None, "company_url": "",
+        "already_applied": bool(existing and existing["status"] in ("applied", "review")),
+    }
+    db.upsert_job({
+        "job_id": request.job_id, "title": job_data["title"], "company": job_data["company"],
+        "location": job_data["location"], "apply_url": apply_url or "", "ats_type": ats_type,
+        "status": existing["status"] if existing else "discovered", "raw_jd": job_data["description"],
+    })
+    active_jobs[:] = [j for j in active_jobs if j.get("job_id") != request.job_id] + [job_data]
+    await broadcast_json({"type": "search_results", "jobs": active_jobs})
+    return job_data
 
 
 # ─── Apply Endpoints ──────────────────────────────────────────
