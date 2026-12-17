@@ -125,6 +125,12 @@ matters more than the form. Click **People** on any job and Apply-Nav:
 
 Nothing is sent automatically: copy the text, open the profile, and send it yourself.
 
+## 🌤️ Using it from Sky
+
+[Sky](https://github.com/Saifulhuq01/sky) (your personal AI assistant) drives Apply-Nav: share a LinkedIn job link
+with Sky and it reads the job, checks the fit against your resume, writes messages, and opens the application here
+(`POST /api/jobs/import` then Apply). You still answer the questions and confirm the submit in this dashboard.
+
 ## 🔑 Checking your AI key
 
 Settings → AI provider → **Test key** makes one tiny request and tells you plainly whether the key works,
